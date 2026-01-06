@@ -1,3 +1,45 @@
 <resources>
     <string name="app_name">My Application</string>
+
+    <string name="vv_title">Verificação Visual</string>
+    <string name="vv_service_host">Service host / IP</string>
+    <string name="vv_host_hint">https://api.exemplo.com</string>
+    <string name="vv_check_health">Check health</string>
+    <string name="vv_save">Salvar</string>
+    <string name="vv_resolved_prefix">Resolvido:</string>
+
+    <string name="vv_current_health">Current service health</string>
+    <string name="vv_status_checking">Status: CHECKING</string>
+    <string name="vv_latency_dash">Latency: —</string>
+    <string name="vv_http_dash">HTTP: —</string>
+
+    <string name="vv_user_idtoken">User idToken</string>
+    <string name="vv_not_authenticated">(não autenticado)</string>
+    <string name="vv_auth_mock">Auth (mock)</string>
+    <string name="vv_copy">Copiar</string>
+    <string name="vv_expires_dash">Expira: —</string>
+
+    <string name="vv_log">Log</string>
+    <string name="vv_ready">Ready.</string>
+
+    <string name="vv_resolved_value">Resolvido: %1$s</string>
+    <string name="vv_latency_ms">Latency: %1$dms</string>
+    <string name="vv_http_code">HTTP: %1$s</string>
+    <string name="vv_expires_at">Expira: %1$d</string>
+
+    <string name="vv_status_healthy">Status: HEALTHY</string>
+    <string name="vv_status_unauthorized">Status: UNAUTHORIZED</string>
+    <string name="vv_status_down">Status: DOWN</string>
+
+    <string name="vv_log_host_saved">Host salvo: %1$s</string>
+    <string name="vv_log_no_token">Sem token para copiar</string>
+    <string name="vv_log_token_copied">Token copiado para a área de transferência</string>
+    <string name="vv_log_auth_failed">Auth falhou</string>
+    <string name="vv_log_auth_ok">Auth OK (mock). Token gerado.</string>
+    <string name="vv_log_health_err">Health erro: %1$s</string>
+    <string name="vv_log_health_ok">Health OK=%1$s http=%2$d latency=%3$dms</string>
+    <string name="vv_log_monitoring">Monitoring Node 001…</string>
+    <string name="vv_log_node_status">Node %1$s status: %2$s</string>
+    <string name="vv_log_missing_rhp">Blocked: missing RelevantHistoryProp</string>
+    <string name="vv_log_rhp_registered">RelevantHistoryProp registrado.</string>
 </resources>

@@ -19,13 +19,35 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
+        debug {
+            // mantém debug rápido e legível
+            isMinifyEnabled = false
+        }
     }
+
+    lint {
+        // CI já roda lint; em release mantemos erro somente para problemas reais
+        abortOnError = true
+        warningsAsErrors = false
+    }
+
+    packaging {
+        resources {
+            // evita empacotamento de artefatos acidentais do código “híbrido”
+            excludes += setOf(
+                "**/*.dart",
+                "**/*.sh"
+            )
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
