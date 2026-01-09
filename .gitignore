@@ -16,3 +16,9 @@ local.properties
 
 # buildSrc build outputs (não versionar)
 /buildSrc/build/
+
+# Kotlin (cache/logs locais)
+/.kotlin/
+
+# Artefatos de distribuição locais
+/dist/

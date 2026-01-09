@@ -1,0 +1,48 @@
+$REMOTE_USER = "SEU_USUARIO"
+$REMOTE_HOST = "SEU_HOST_OU_IP"
+$REMOTE_PORT = 22
+
+$TAG      = "ysIo-sclPtlf"
+$IMAGE    = "hyukiody/secure-io-engine:$TAG"
+$NAME     = "ysio-sclptlf"
+$PORT_MAP = "8080:80"
+
+$REMOTE_CMD = @"
+set -euo pipefail
+
+echo "== Target =="
+echo "IMAGE=$IMAGE"
+echo "NAME=$NAME"
+echo "PORT_MAP=$PORT_MAP"
+
+echo "== Remote Docker =="
+docker version
+docker info >/dev/null
+
+echo "== Image present + digest =="
+docker image inspect $IMAGE --format 'Id={{.Id}} RepoDigests={{json .RepoDigests}}' || {
+  echo "Image não encontrada localmente, fazendo pull..."
+  docker pull $IMAGE
+  docker image inspect $IMAGE --format 'Id={{.Id}} RepoDigests={{json .RepoDigests}}'
+}
+
+echo "== Container status (se existir) =="
+if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
+  echo "-- container inspect --"
+  docker container inspect "$NAME" --format 'Name={{.Name}} Image={{.Config.Image}} ImageId={{.Image}} State={{.State.Status}}'
+  echo "-- last logs --"
+  docker logs --tail 120 "$NAME" || true
+else
+  echo "Container $NAME não existe."
+fi
+
+echo "== HTTP check =="
+HOST_PORT="${PORT_MAP%%:*}"
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSI "http://localhost:${HOST_PORT}/" | head -n 20
+else
+  wget -S --spider "http://localhost:${HOST_PORT}/" 2>&1 | head -n 30
+fi
+"@
+
+ssh -p $REMOTE_PORT "$REMOTE_USER@$REMOTE_HOST" "bash -lc $([System.Management.Automation.Language.CodeGeneration]::QuoteArgument($REMOTE_CMD))"

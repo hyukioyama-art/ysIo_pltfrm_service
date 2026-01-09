@@ -1,0 +1,207 @@
+name: build-sign-sbom-scan-push
+
+on:
+  push:
+    tags:
+      - 'ysIo-sclPltf-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  IMAGE: hyukiody/secure-io-engine
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # Policy/licenças: ORT (gera relatórios e pode falhar o build conforme regras)
+      - name: ORT (license/policy check)
+        uses: oss-review-toolkit/ort-ci-github-action@v1
+        with:
+          allow-dynamic-versions: 'false'
+          fail-on: 'violations'
+          ort-cli-args: >-
+            -P ort.scanner.skipExcluded=true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload ORT reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ort-reports
+          path: |
+            **/ort-results/**
+            **/ort-reports/**
+
+      - name: Gradle build (audit)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Run checks (tests + lint)
+        run: ./gradlew --no-daemon --stacktrace --info check
+
+      - name: Dependency report (audit artifact)
+        run: ./gradlew --no-daemon --stacktrace --info :app:dependencies
+
+      - name: Build APK (debug)
+        run: ./gradlew --no-daemon --stacktrace --info :app:assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-debug
+          path: app/build/outputs/apk/debug/*.apk
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: build
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=tag
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push (verbose)
+        id: buildpush
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: false
+          build-args: |
+            BUILDKIT_INLINE_CACHE=1
+
+      # Resolve o digest do tag publicado para usar um identificador imutável (auditável)
+      - name: Resolve published image digest
+        id: digest
+        env:
+          TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          FULL_IMAGE="${{ env.IMAGE }}:${TAG}"
+          docker buildx imagetools inspect "$FULL_IMAGE" --format '{{json .Manifest}}' | cat >/dev/null
+          DIGEST="$(docker buildx imagetools inspect "$FULL_IMAGE" --format '{{.Manifest.Digest}}')"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${{ env.IMAGE }}@${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: ${{ env.IMAGE }}@${DIGEST}"
+
+      - name: Install Syft (SBOM)
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Generate SBOM (Syft, by digest)
+        run: syft "${{ steps.digest.outputs.image_ref }}" -o spdx-json=sbom.spdx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-spdx
+          path: sbom.spdx.json
+
+      - name: Install Grype (vuln scan)
+        uses: anchore/scan-action/download-grype@v0
+
+      - name: Vulnerability scan (Grype, by digest)
+        run: grype "${{ steps.digest.outputs.image_ref }}" --fail-on high --output table
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Cosign sign (keyless, by digest)
+        env:
+          COSIGN_EXPERIMENTAL: "true"
+        run: |
+          cosign sign --yes "${{ steps.digest.outputs.image_ref }}"
+
+      - name: Cosign attest SBOM (keyless, by digest)
+        env:
+          COSIGN_EXPERIMENTAL: "true"
+        run: |
+          cosign attest --yes --predicate sbom.spdx.json --type spdxjson "${{ steps.digest.outputs.image_ref }}"
+
+      - name: Write image ref artifact (deploy input)
+        run: |
+          echo "${{ steps.digest.outputs.image_ref }}" > image-ref.txt
+
+      - name: Upload image ref artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-ref
+          path: image-ref.txt
+
+  deploy:
+    name: Deploy container (SSH)
+    runs-on: ubuntu-latest
+    needs: docker
+    environment: production
+    env:
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+
+    steps:
+      - name: Deploy via SSH (pull by tag + restart)
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ env.DEPLOY_PORT || '22' }}
+          script: |
+            set -euo pipefail
+
+            TAG="${{ github.ref_name }}"
+            IMAGE="${{ env.IMAGE }}:${TAG}"
+            CONTAINER_NAME="secure-io-engine"
+
+            echo "== Pull =="
+            docker pull "$IMAGE"
+
+            echo "== Stop/Rm old (if exists) =="
+            if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
+              docker rm -f "$CONTAINER_NAME"
+            fi
+
+            echo "== Run new tag =="
+            docker run -d --restart unless-stopped \
+              --name "$CONTAINER_NAME" \
+              -p 8080:8080 \
+              "$IMAGE"
+
+            docker image prune -f

@@ -1,0 +1,251 @@
+# MyApplication — Guia rápido (dev + acessibilidade)
+
+Este arquivo tem objetivo de **acessibilidade para quem chega no repositório**: explica estrutura, como rodar, fluxos da UI e pontos de extensão.
+
+> Nota: versões/nomes aqui refletem o estado atual do workspace em `app/`.
+
+## Sumário
+- [1. O que é](#1-o-que-é)
+- [2. Requisitos](#2-requisitos)
+- [3. Como rodar (rápido)](#3-como-rodar-rápido)
+- [4. Estrutura do projeto](#4-estrutura-do-projeto)
+- [5. Arquitetura (camadas)](#5-arquitetura-camadas)
+- [6. Fluxos da UI / casos de uso](#6-fluxos-da-ui--casos-de-uso)
+- [7. Integrações esperadas](#7-integrações-esperadas)
+- [8. Testes](#8-testes)
+- [9. Backlog sugerido (melhorias de acessibilidade e DX)](#9-backlog-sugerido-melhorias-de-acessibilidade-e-dx)
+- [10. Separação em 2 repositórios — cronograma de desenvolvimento](#10-separação-em-2-repositórios--cronograma-de-desenvolvimento)
+
+---
+
+## 1. O que é
+App Android (Kotlin, Views + ViewBinding) que demonstra:
+- autenticação **mock** (emissão/validação básica de token)
+- health-check de um backend (`GET /health`) com header obrigatório `X-Relevant-History-Prop`
+- registro local de *RelevantHistoryProp* com regra: **"se já foi registrado, é verdadeiro"**
+- engine de verificação/auto-exclusão de nós (demo de domínio)
+- ponte nativa (`stringFromJNI()`) via CMake/NDK
+
+---
+
+## 2. Requisitos
+- Android Studio recente
+- SDK:
+  - `minSdk 24`
+  - `targetSdk 35`
+  - `compileSdk 35`
+- JDK 11
+
+---
+
+## 3. Como rodar (rápido)
+1) Abra o projeto no Android Studio.
+2) Rode a configuração **app** em um emulador/dispositivo.
+3) Na tela:
+   - informe `Host` (ex.: `https://seu-servidor.com`)
+   - clique em **Salvar host**
+   - clique em **Auth** para gerar token
+   - clique em **Check health** para chamar `{host}/health`
+
+Observação importante (comportamento esperado):
+- na **primeira** tentativa de health-check por host/sessão, o app **registra** a prop e **bloqueia** a chamada (simulando requisito de “consent/auditoria”).
+- a partir da **segunda**, a chamada é permitida e o header é enviado.
+
+---
+
+## 4. Estrutura-do-projeto
+Arquivos/pastas principais (no módulo `app/`):
+
+- `build.gradle.kts` — build do app, sourceSets customizados e CMake
+- `src/uee/AndroidManifest.xml` — manifest efetivo do app
+- `src/uee/java/com/example/myapplication/`
+  - `MainActivity.kt` — UI e orquestração da demo
+  - `domain/`
+    - `models/NodeModels.kt` — modelos e enums
+    - `interfaces/ServiceInterfaces.kt` — contratos (Auth, AccessControl etc.)
+  - `data/` — implementações locais/mock
+    - `MockAuthService.kt`
+    - `ServiceHealthClient.kt`
+    - `RelevantHistoryRegistry.kt`
+    - `InMemoryRelationGraph.kt`
+    - `StandardAccessControlService.kt`
+    - `BasicAutoExclusionEngine.kt`
+- `src/test/java/.../ArchitectureTest.kt` — testes unitários de domínio/dados
+- `src/uee/cpp/` — CMake/NDK (função nativa usada pela UI)
+
+---
+
+## 5. Arquitetura (camadas)
+### 5.1 Domínio (`domain`)
+- **Objetivo:** declarar regras e contratos estáveis.
+- Inclui:
+  - `UserNode`, `Relation`, `Credentials`, `AuthToken`
+  - enums: `NodeStatus`, `AccessLevel`, `RelationType`
+  - interfaces: `AuthService`, `RelationGraph`, `AccessControlService`, `AutoExclusionEngine`, `ReboundPolicy`
+
+### 5.2 Dados (`data`)
+- **Objetivo:** fornecer implementações (mock/in-memory) dos contratos.
+- Destaques:
+  - `ServiceHealthClient` usa `HttpURLConnection` e exige `X-Relevant-History-Prop`.
+  - `RelevantHistoryRegistry` persiste em `SharedPreferences`.
+  - `MockAuthService` gera token estilo JWT **não assinado** (apenas demo) e valida `exp` + scope.
+
+### 5.3 UI (`MainActivity`)
+- ViewBinding.
+- Executa IO em coroutines.
+- Faz “injeção manual” (instancia serviços diretamente).
+
+---
+
+## 6. Fluxos da UI / casos de uso
+### UC1 — Configurar host
+- persiste `host` em `SharedPreferences` (`visual_verify`).
+
+### UC2 — Autenticar (mock)
+- gera token local com expiração (1h) e scope `health:read`.
+
+### UC3 — Copiar token
+- copia token para Clipboard.
+
+### UC4 — Health-check
+- envia `GET {host}/health` e mostra:
+  - status (healthy/down/unauthorized)
+  - http code
+  - latência
+- envia `Authorization: Bearer <token>` se houver token.
+- envia sempre o header `X-Relevant-History-Prop` quando permitido.
+
+### UC5 — AutoExclusionEngine (demo)
+- inicia loop de verificação.
+- monitora um nó de exemplo.
+- loga alterações de status via callback.
+
+---
+
+## 7. Integrações esperadas
+Backend mínimo para integrar:
+- endpoint `GET /health` (retornar 2xx quando ok)
+- aceitar header `X-Relevant-History-Prop`
+- (opcional) validar `Authorization: Bearer` e scope `health:read`
+
+Sugestão de contrato para `/health`:
+- 200 OK: serviço saudável
+- 401/403: sem permissão
+- 5xx: indisponível
+
+---
+
+## 8. Testes
+- Testes unitários em `src/test/java/.../ArchitectureTest.kt` cobrindo:
+  - `RelationGraph` (hiddenFrom)
+  - `StandardAccessControlService` (blocked/excluded/access levels)
+  - `BasicAutoExclusionEngine` (timeout e rebound policy)
+
+---
+
+## 9. Backlog sugerido (melhorias de acessibilidade e DX)
+Acessibilidade (usuário final):
+- adicionar descrições de conteúdo (`contentDescription`) e labels consistentes nos inputs/botões
+- mensagens de erro claras (host inválido/sem internet/timeouts)
+- manter logs em área rolável + botão “Limpar”
+
+DX/Manutenção:
+- mover regras da Activity para classes de “use case”
+- substituir `HttpURLConnection` por OkHttp/Retrofit
+- armazenamento seguro do token (Jetpack Security)
+- parametrizar `path` do health-check e timeouts
+
+---
+
+## 10. Separação em 2 repositórios — cronograma de desenvolvimento
+
+### Objetivo
+Separar o código em **dois repositórios independentes**, reduzindo acoplamento e simplificando build/CI:
+1) **Repo Android** (este): app Kotlin/NDK.
+2) **Repo Dart**: scripts/ferramentas/serviços em Dart (diretórios `lib/`, `services/`, `Project/`, `lib1/` e quaisquer `*.dart` fora do app Android).
+
+### Escopo do split (o que vai para cada repo)
+**Fica no repo Android**
+- `build.gradle.kts`, `proguard-rules.pro`, `src/uee/**` (exceto `*.dart`), `src/test/**`, `src/androidTest/**`, `src/uee/cpp/**`, `development_auxiliary.txt`.
+
+**Vai para o repo Dart**
+- `lib/**`, `services/**`, `Project/**`, `lib1/**` e todos os `*.dart` hoje espalhados (ex.: `src/uee/new*.dart`).
+
+### Cronograma sugerido (2 semanas, com entregáveis)
+
+#### Semana 1 — Preparação e extração segura
+**Dia 1: Inventário e decisão de fronteiras**
+- listar todos os `*.dart` e identificar quais são:
+  - CLI/scripts (ex.: `new.dart`)
+  - libs compartilhadas (models/utils)
+  - “rascunhos”/arquivos órfãos
+- decisão de nomes/URLs dos repositórios e owners.
+
+**Dia 2: Repo Dart (bootstrap)**
+- criar novo repositório Dart.
+- adicionar `README.md` e `LICENSE` (se aplicável).
+- criar/ajustar `pubspec.yaml` (se ainda não existir) e definir estrutura:
+  - `lib/` (biblioteca)
+  - `bin/` (executáveis/CLI)
+  - `test/`
+
+**Dia 3: Migração do código Dart**
+- mover `lib/`, `services/`, `Project/`, `lib1/` para o repo Dart.
+- mover `src/uee/*.dart` para o repo Dart (ou remover se não forem usados).
+- garantir que o repo Dart execute:
+  - formatação (`dart format`)
+  - análise estática (`dart analyze`)
+  - testes (`dart test`, se houver)
+
+**Dia 4: Limpeza do repo Android**
+- remover do repo Android:
+  - `lib/**/*.dart`, `services/**/*.dart`, `Project/**`, `lib1/**`, `src/uee/*.dart`
+- ajustar `.gitignore` e `packaging.resources.excludes` (manter ou revisar).
+- confirmar build Android (debug + unit tests).
+
+**Dia 5: Contrato de integração**
+- documentar como os repos conversam (escolher 1):
+  - (recomendado) contrato HTTP/JSON
+  - ou geração de artefatos (ex.: arquivo JSON versionado)
+  - ou submodule (evitar se possível)
+- criar um documento curto de “Contrato” (endpoints/headers/formatos).
+
+#### Semana 2 — CI/CD, versionamento e hardening
+**Dia 6: CI do Android**
+- pipeline mínimo:
+  - `./gradlew testDebugUnitTest`
+  - `./gradlew lintDebug` (opcional)
+  - build APK debug/release (conforme necessário)
+
+**Dia 7: CI do Dart**
+- pipeline mínimo:
+  - `dart format --output=none --set-exit-if-changed .`
+  - `dart analyze`
+  - `dart test`
+
+**Dia 8: Versionamento e releases**
+- definir estratégia (tags SemVer) e artefatos:
+  - Android: versionCode/versionName
+  - Dart: versão do pacote (pubspec)
+
+**Dia 9: Ajustes finais e documentação**
+- atualizar este `development_auxiliary.txt` (Android) para apontar o repo Dart.
+- adicionar no repo Dart um `README` com “como rodar” e “como publicar/usar”.
+
+**Dia 10: Corte e estabilização**
+- congelar merges por algumas horas (cutover).
+- garantir que:
+  - Android builda limpo sem Dart
+  - Dart builda/testa sem Android
+- criar release/tag de ambos.
+
+### Critérios de pronto (Definition of Done)
+- Android: compila e testes unitários passam sem qualquer arquivo `.dart` no repo.
+- Dart: `dart format/analyze/test` passam.
+- Documentação: ambos repos têm README com passos de execução e integração.
+- Integração: contrato definido (headers/paths) e versionado.
+
+### Riscos comuns (check rápido)
+- imports cruzados “invisíveis” (Android dependendo de um arquivo gerado por script Dart).
+- arquivos `*.dart` dentro de `src/uee/` que eram apenas placeholder.
+- scripts `.sh` dependentes de paths antigos.
