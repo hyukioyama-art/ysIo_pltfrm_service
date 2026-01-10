@@ -22,3 +22,18 @@ local.properties
 
 # Artefatos de distribuição locais
 /dist/
+
+# VS Code
+/.vscode/
+
+# IntelliJ/Android Studio (any nested .idea folders)
+**/.idea/
+
+# Android / Gradle build outputs
+**/build/
+
+# Dart/Flutter tool outputs (generated)
+**/.dart_tool/
+**/pubspec.lock
+**/*.snapshot
+app/dart_root/out_dart_repo/

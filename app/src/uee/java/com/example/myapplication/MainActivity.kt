@@ -8,7 +8,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import com.example.myapplication.data.BasicAutoExclusionEngine
-import com.example.myapplication.data.InMemoryRelationGraph
+import com.example.myapplication.data.relationships.InMemoryRelationGraph
 import com.example.myapplication.data.MockAuthService
 import com.example.myapplication.data.RelevantHistoryRegistry
 import com.example.myapplication.data.ServiceHealthClient
