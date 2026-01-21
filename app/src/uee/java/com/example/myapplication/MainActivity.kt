@@ -7,15 +7,15 @@ import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
-import com.example.myapplication.data.BasicAutoExclusionEngine
+import com.example.myapplication.data.exclusion.BasicAutoExclusionEngine
 import com.example.myapplication.data.relationships.InMemoryRelationGraph
-import com.example.myapplication.data.MockAuthService
+import com.example.myapplication.data.auth.MockAuthService
 import com.example.myapplication.data.RelevantHistoryRegistry
-import com.example.myapplication.data.ServiceHealthClient
+import com.example.myapplication.data.health.ServiceHealthClient
 import com.example.myapplication.databinding.ActivityMainBinding
-import com.example.myapplication.domain.models.Credentials
-import com.example.myapplication.domain.models.NodeStatus
-import com.example.myapplication.domain.models.UserNode
+import com.example.myapplication.domain.auth.Credentials
+import com.example.myapplication.domain.nodes.NodeStatus
+import com.example.myapplication.domain.nodes.UserNode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 

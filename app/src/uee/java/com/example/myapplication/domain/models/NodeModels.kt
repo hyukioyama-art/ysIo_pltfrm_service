@@ -1,26 +1,45 @@
+@file:Suppress("DEPRECATION")
 package com.example.myapplication.domain.models
 
-// Enums de controle
-enum class AccessLevel { PUBLIC, FRIEND, PRIVATE, BLOCKED }
-enum class NodeStatus { ACTIVE, PENDING, EXCLUDED, VERIFIED }
-enum class RelationType { KNOWN_FRIEND, HIDDEN_FROM }
-
-// Modelos de dados de Nó
-data class UserNode(
-    val id: String,
-    val publicKey: String,
-    val status: NodeStatus,
-    val lastVerified: Long
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.access.AccessLevel",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.access.AccessLevel")
 )
+typealias AccessLevel = com.example.myapplication.domain.access.AccessLevel
 
-// Modelo de Relação
-data class Relation(
-    val fromNode: String,
-    val toNode: String,
-    val type: RelationType
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.nodes.NodeStatus",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.nodes.NodeStatus")
 )
+typealias NodeStatus = com.example.myapplication.domain.nodes.NodeStatus
 
-// Modelos de Autenticação
-data class Credentials(val identifier: String, val secret: String)
-data class AuthToken(val value: String, val expiresAt: Long)
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.relationships.RelationType",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.relationships.RelationType")
+)
+typealias RelationType = com.example.myapplication.domain.relationships.RelationType
+
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.nodes.UserNode",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.nodes.UserNode")
+)
+typealias UserNode = com.example.myapplication.domain.nodes.UserNode
+
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.relationships.Relation",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.relationships.Relation")
+)
+typealias Relation = com.example.myapplication.domain.relationships.Relation
+
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.auth.Credentials",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.auth.Credentials")
+)
+typealias Credentials = com.example.myapplication.domain.auth.Credentials
+
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.auth.AuthToken",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.auth.AuthToken")
+)
+typealias AuthToken = com.example.myapplication.domain.auth.AuthToken
 

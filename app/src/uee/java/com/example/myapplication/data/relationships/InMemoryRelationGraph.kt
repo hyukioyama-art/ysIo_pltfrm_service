@@ -1,7 +1,7 @@
 package com.example.myapplication.data.relationships
 
-import com.example.myapplication.domain.interfaces.RelationGraph
-import com.example.myapplication.domain.models.RelationType
+import com.example.myapplication.domain.relationships.RelationGraph
+import com.example.myapplication.domain.relationships.RelationType
 import java.util.concurrent.ConcurrentHashMap
 
 // Implementação em memória do grafo de relações

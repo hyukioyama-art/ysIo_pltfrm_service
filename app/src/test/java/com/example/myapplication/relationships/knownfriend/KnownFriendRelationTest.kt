@@ -1,7 +1,7 @@
 package com.example.myapplication.relationships.knownfriend
 
 import com.example.myapplication.data.relationships.InMemoryRelationGraph
-import com.example.myapplication.domain.models.RelationType
+import com.example.myapplication.domain.relationships.RelationType
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

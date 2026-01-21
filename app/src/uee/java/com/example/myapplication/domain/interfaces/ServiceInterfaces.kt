@@ -1,38 +1,32 @@
+@file:Suppress("DEPRECATION")
 package com.example.myapplication.domain.interfaces
 
-import com.example.myapplication.domain.models.*
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.auth.AuthService",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.auth.AuthService")
+)
+typealias AuthService = com.example.myapplication.domain.auth.AuthService
 
-interface AuthService {
-    suspend fun authenticate(credentials: Credentials): AuthToken?
-    suspend fun verify(token: AuthToken): Boolean
-    suspend fun revoke(token: AuthToken)
-}
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.access.AccessControlService",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.access.AccessControlService")
+)
+typealias AccessControlService = com.example.myapplication.domain.access.AccessControlService
 
-interface AccessControlService {
-    fun canAccess(requester: UserNode, target: UserNode): Boolean
-    fun getAccessLevel(requester: UserNode, target: UserNode): AccessLevel
-}
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.relationships.RelationGraph",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.relationships.RelationGraph")
+)
+typealias RelationGraph = com.example.myapplication.domain.relationships.RelationGraph
 
-interface RelationGraph {
-    fun addKnownFriend(from: String, to: String)
-    fun addHiddenFrom(from: String, to: String)
-    fun getRelation(from: String, to: String): RelationType?
-    fun isVisibleTo(nodeId: String, viewerId: String): Boolean
-}
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.exclusion.AutoExclusionEngine",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.exclusion.AutoExclusionEngine")
+)
+typealias AutoExclusionEngine = com.example.myapplication.domain.exclusion.AutoExclusionEngine
 
-interface AutoExclusionEngine {
-    suspend fun startRealTimeVerification()
-    suspend fun verifyNode(node: UserNode): NodeStatus
-    suspend fun excludeNode(nodeId: String, reason: String)
-    fun onNodeStatusChange(callback: (UserNode, NodeStatus) -> Unit)
-    fun setReboundPolicy(policy: ReboundPolicy)
-}
-
-/**
- * Interface defining strategies for nodes to recover (rebound) from
- * negative states (PENDING, EXCLUDED) back to ACTIVE/VERIFIED.
- */
-interface ReboundPolicy {
-    fun canRebound(node: UserNode): Boolean
-    fun onSuccessRebound(node: UserNode): NodeStatus
-}
+@Deprecated(
+    message = "Moved to com.example.myapplication.domain.exclusion.ReboundPolicy",
+    replaceWith = ReplaceWith("com.example.myapplication.domain.exclusion.ReboundPolicy")
+)
+typealias ReboundPolicy = com.example.myapplication.domain.exclusion.ReboundPolicy

@@ -14,7 +14,7 @@ Examples in this repo:
 - `KNOWN_FRIEND` → `KnownFriendRelationTest`
 
 ## Test layout conventions
-- Relationship tests: `app/src/test/java/.../relationships/<relation-name>/...Test.kt`
+- Relationship tests: `app/src/test/java/.../relationships/<relation-name>/...Test.kt` (includes `objecttypefunction` specs)
 - Access-control tests: `app/src/test/java/.../access/...Test.kt`
 - Exclusion engine tests: `app/src/test/java/.../exclusion/...Test.kt`
 

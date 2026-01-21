@@ -6,12 +6,18 @@
 
 ## Recommended package structure
 ### Domain (interfaces + models)
-- `com.example.myapplication.domain.interfaces` — interfaces (currently consolidated in `ServiceInterfaces.kt`)
-- `com.example.myapplication.domain.models` — data models and enums
+- `com.example.myapplication.domain.relationships` — `RelationType`, `Relation`, `RelationGraph`, `ObjectTypeFunctionRelation`
+- `com.example.myapplication.domain.access` — `AccessLevel`, `AccessControlService`
+- `com.example.myapplication.domain.nodes` — `UserNode`, `NodeStatus`
+- `com.example.myapplication.domain.auth` — `AuthService`, `Credentials`, `AuthToken`
+- `com.example.myapplication.domain.exclusion` — `AutoExclusionEngine`, `ReboundPolicy`
 
 ### Data / implementations
-- `com.example.myapplication.data` — service implementations
-- `com.example.myapplication.data.relationships` — relationship graph implementations
+- `com.example.myapplication.data.relationships` — relationship graph + object/function relation registries
+- `com.example.myapplication.data.access` — access-control service implementations
+- `com.example.myapplication.data.exclusion` — auto-exclusion engine implementations
+- `com.example.myapplication.data.auth` — auth adapters
+- `com.example.myapplication.data.health` — health-check client
 
 ## Relationship implementations
 - Store relationship graph implementations under `data.relationships`.

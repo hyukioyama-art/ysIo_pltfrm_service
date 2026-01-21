@@ -1,8 +1,8 @@
 package com.example.myapplication.exclusion
 
-import com.example.myapplication.data.BasicAutoExclusionEngine
-import com.example.myapplication.domain.models.NodeStatus
-import com.example.myapplication.domain.models.UserNode
+import com.example.myapplication.data.exclusion.BasicAutoExclusionEngine
+import com.example.myapplication.domain.nodes.NodeStatus
+import com.example.myapplication.domain.nodes.UserNode
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test

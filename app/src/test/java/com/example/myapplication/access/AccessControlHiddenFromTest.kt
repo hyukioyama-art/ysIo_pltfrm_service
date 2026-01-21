@@ -1,9 +1,9 @@
 package com.example.myapplication.access
 
-import com.example.myapplication.data.StandardAccessControlService
+import com.example.myapplication.data.access.StandardAccessControlService
 import com.example.myapplication.data.relationships.InMemoryRelationGraph
-import com.example.myapplication.domain.models.NodeStatus
-import com.example.myapplication.domain.models.UserNode
+import com.example.myapplication.domain.nodes.NodeStatus
+import com.example.myapplication.domain.nodes.UserNode
 import org.junit.Assert.assertFalse
 import org.junit.Test
 
