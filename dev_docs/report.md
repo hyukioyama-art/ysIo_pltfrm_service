@@ -9,6 +9,15 @@
 
 ## Changelog
 
+### v0.2.1 - 2026-01-21: Relay Build Fix
+
+#### Fixed
+- **Relay plugin resolution** - registered `kotlin-jvm` and `kotlin-serialization` plugins in root `build.gradle.kts` with `apply false`; relay module now references them without version conflicts.
+- **Missing import** - added `contentOrNull` import to `relay/Application.kt`.
+- Relay module now builds successfully alongside app module.
+
+---
+
 ### v0.2.0 - 2026-01-21: Domain-Driven Package Reorganization
 
 #### Added
@@ -79,6 +88,12 @@
 | `data.health` | `ServiceHealthClient` | HTTP health-check client |
 | | `HealthResult` | Response model |
 
+### Relay Module (`relay/`)
+| Component | Description |
+|-----------|-------------|
+| `Application.kt` | Ktor server with WebSocket relay, presence, and health endpoints |
+| Dependencies | Ktor Server (Netty), WebSockets, Content Negotiation, kotlinx-serialization |
+
 ### Test Coverage (`app/src/test/`)
 | Folder | Tests |
 |--------|-------|
@@ -90,22 +105,12 @@
 
 ---
 
-## Key changes (prior)
-### Relationship implementation
-- Moved `InMemoryRelationGraph` into `com.example.myapplication.data.relationships`.
-- Added a deprecated `typealias` at the original package path to reduce breakage risk.
-
-### Test suite structure
-- Split the previous multi-purpose test into focused units:
-  - Relationship instance tests (`KNOWN_FRIEND`, `HIDDEN_FROM`)
-  - Access control behavior tests
-  - Auto-exclusion and rebound policy tests
-
 ## Build/verification
 - Verified: `:app:testDebugUnitTest` succeeded (2026-01-21).
+- Verified: `:relay:build` succeeded (2026-01-21).
 
 ## Next engineering steps
 - Remove deprecated shims after one stable release.
 - Decide if `ArchitectureTest.kt` placeholder should be deleted entirely (it is currently deprecated).
-- Validate `:relay` builds cleanly and add its own unit tests (TDD) before adding more features.
+- Add unit tests for `:relay` module (TDD) before adding more features.
 - Add CI workflow(s) to run unit tests on PRs.

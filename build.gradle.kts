@@ -2,6 +2,8 @@
 plugins {
     alias(libs.plugins.android.application) apply false
     alias(libs.plugins.kotlin.android) apply false
+    alias(libs.plugins.kotlin.jvm) apply false
+    alias(libs.plugins.kotlin.serialization) apply false
 
     // buildSrc plugin (SecretScanPlugin)
     // Observação: este plugin interno pode não estar disponível em ambientes isolados (ex.: build no Docker).
