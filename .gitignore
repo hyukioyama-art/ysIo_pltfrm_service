@@ -43,3 +43,5 @@ app/dart_root/out_dart_repo/
 *.iml
 .gradle/
 build/
+
+.settings/
