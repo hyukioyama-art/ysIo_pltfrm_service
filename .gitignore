@@ -38,3 +38,8 @@ local.properties
 **/*.snapshot
 app/dart_root/out_dart_repo/
 .aider*
+
+.idea/
+*.iml
+.gradle/
+build/
