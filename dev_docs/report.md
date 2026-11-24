@@ -1,13 +1,29 @@
-# Development Report (Jan 2026)
+# Development Report (Updated Nov 2026)
 
 ## Summary
 - Relationship graph code was reorganized for clearer structure.
-- Tests were reorganized to enforce TDD and the rule: **each relationship instance has its own test class**.
-- Android unit tests were executed successfully.
+- Tests enforce TDD across both `:app` (one test class per relationship instance) and `:relay` (Ktor `testApplication` integration suite).
+- `chore/split-android` converged onto `main` (`v0.2.1` tagged; `chore/split-dart` retired).
 
 ---
 
 ## Changelog
+
+### Unreleased (post-v0.2.1) - 2026-11-24: `:relay` TDD Suite & Boundary Hardening
+
+#### Added
+- **`RelayRateLimiter.kt`** — stateless, ciphertext-opaque `FixedWindowRateLimiter` and `RelayRateLimitConfig` enforcing HTTP (`429`), WebSocket handshake (`TRY_AGAIN_LATER`), and per-session frame (`VIOLATED_POLICY`) limits with injectable clock.
+- **`RelayApplicationTest.kt`** — 7 deterministic Ktor `testApplication` tests covering `X-Relevant-History-Prop` fail-closed checks, constant-time room secret rejection, `PartyRoom` isolation, opaque `RelayPayload` broadcast without sender self-echo, and HTTP/WS boundary rate limiting.
+- **`HealthResponse` DTO** in `Protocol.kt` for typed `kotlinx.serialization` responses on `/health`.
+
+#### Changed
+- Refactored `Application.kt` into `Application.relayModule(...)` with per-module `PartyRoom` state, constant-time secret comparison (`MessageDigest.isEqual`), and bounded `maxFrameSize` (64 KiB default).
+- Converged `chore/split-android` onto `main`, tagged `v0.2.1`, and retired `chore/split-dart`.
+
+#### Fixed
+- Resolved latent `kotlinx.serialization` failure on `GET /health` caused by untyped `Map<String, Any>` responses.
+
+---
 
 ### v0.2.1 - 2026-01-21: Relay Build Fix
 
@@ -91,8 +107,11 @@
 ### Relay Module (`relay/`)
 | Component | Description |
 |-----------|-------------|
-| `Application.kt` | Ktor server with WebSocket relay, presence, and health endpoints |
-| Dependencies | Ktor Server (Netty), WebSockets, Content Negotiation, kotlinx-serialization |
+| `Application.kt` | Ktor `relayModule` with stateless WebSocket relay, `PartyRoom` isolation, constant-time secret check, and typed `/health` |
+| `Protocol.kt` | Serializable WebSocket envelopes (`ClientHello`, `ServerWelcome`, `PresenceUpdate`, `Heartbeat`, `RelayPayload`) and `HealthResponse` |
+| `RelayRateLimiter.kt` | Stateless `FixedWindowRateLimiter` and `RelayRateLimitConfig` for HTTP, WS handshake, and WS frame boundaries |
+| `RelayApplicationTest.kt` | 7 Ktor `testApplication` integration tests (fail-closed headers, room isolation, opaque broadcast, rate limiting) |
+| Dependencies | Ktor Server (Netty), WebSockets, Content Negotiation, kotlinx-serialization, Ktor Server Test Host |
 
 ### Test Coverage (`app/src/test/`)
 | Folder | Tests |
@@ -107,10 +126,9 @@
 
 ## Build/verification
 - Verified: `:app:testDebugUnitTest` succeeded (2026-01-21).
-- Verified: `:relay:build` succeeded (2026-01-21).
+- Verified: `:relay:test` succeeded — 7/7 tests passing (2026-11-24).
 
 ## Next engineering steps
-- Remove deprecated shims after one stable release.
-- Decide if `ArchitectureTest.kt` placeholder should be deleted entirely (it is currently deprecated).
-- Add unit tests for `:relay` module (TDD) before adding more features.
-- Add CI workflow(s) to run unit tests on PRs.
+- Prune the 7 `@Deprecated typealias` compatibility shims and deprecated `ArchitectureTest.kt` (now that `v0.2.1` is tagged on `main`).
+- Graduate $O(1)$ EWMA anomaly detection into `:relay` for room/connection flood detection without inspecting ciphertext.
+- Add CI workflow(s) to run `:relay:test` and `:app:testDebugUnitTest` on PRs.

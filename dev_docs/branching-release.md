@@ -26,9 +26,9 @@ If you prefer simpler ops, you can do trunk-based:
 ## “Prepare to push” checklist
 1. `git status` is clean except intended changes.
 2. IDE/cache artifacts are ignored.
-3. Only source + docs + required configs are staged.
-4. Tests pass: `./gradlew.bat :app:testDebugUnitTest`.
+3. Only source + docs + required configs are staged (documentation updated before pushing).
+4. Tests pass: `./gradlew :relay:test --configure-on-demand` and `./gradlew :app:testDebugUnitTest`.
 
-## Suggested branch naming for the current work
-- You are currently on `chore/split-android`.
-- If this work is destined for `main`, merge via PR and squash (recommended).
+## Current branch state
+- `chore/split-android` has been converged onto `main` and tagged `v0.2.1` (`chore/split-dart` retired).
+- Active development targets `main` (or short-lived `feature/*` / `chore/*` branches merged into `main`).
