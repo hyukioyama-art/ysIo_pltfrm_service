@@ -17,7 +17,7 @@ Examples in this repo:
 - Relationship tests: `app/src/test/java/.../relationships/<relation-name>/...Test.kt` (includes `objecttypefunction` specs)
 - Access-control tests: `app/src/test/java/.../access/...Test.kt`
 - Exclusion engine tests: `app/src/test/java/.../exclusion/...Test.kt`
-- Relay integration tests: `relay/src/test/kotlin/com/ysio/relay/RelayApplicationTest.kt` (Ktor `testApplication` with injectable clock for deterministic boundary testing)
+- Relay integration & unit tests: `relay/src/test/kotlin/com/ysio/relay/RelayApplicationTest.kt` (Ktor `testApplication` with injectable clock) and `RelayAnomalyDetectorTest.kt` ($O(1)$ EWMA unit tests)
 
 ## Naming
 - Prefer behavior naming:

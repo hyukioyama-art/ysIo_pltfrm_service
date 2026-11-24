@@ -27,8 +27,8 @@
 - Constant-time room secret verification (`MessageDigest.isEqual`).
 - Bounded WebSocket `maxFrameSize` (64 KiB default).
 - Stateless, ciphertext-opaque `FixedWindowRateLimiter` enforcing HTTP (`429`), WebSocket handshake (`TRY_AGAIN_LATER`), and per-session frame (`VIOLATED_POLICY`) budgets.
+- $O(1)$ `MultivariateEwmaEngine` (`RelayAnomalyDetector.kt`, ADR-0001) disconnecting anomalous opaque transport spikes (`VIOLATED_POLICY`) without inspecting ciphertext.
 
 ## Recommended next steps (not implemented yet)
-- $O(1)$ EWMA anomaly detection at the relay boundary for room/connection flood detection without inspecting ciphertext.
 - Strong invite secrets (high entropy), short-lived, limited use.
 - Optional device-bound identity proof for higher assurance.

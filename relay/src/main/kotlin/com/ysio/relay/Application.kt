@@ -41,6 +41,7 @@ private data class PartyRoom(
     val code: String,
     val secret: String,
     val members: MutableSet<Member> = CopyOnWriteArraySet(),
+    val anomalyEngine: MultivariateEwmaEngine,
 )
 
 fun main() {
@@ -55,10 +56,11 @@ fun main() {
 /**
  * Stateless, ciphertext-opaque Ktor relay module.
  * Enforces fail-closed `X-Relevant-History-Prop` verification, isolated [PartyRoom]
- * broadcast domains, and boundary rate limiting.
+ * broadcast domains, boundary rate limiting, and O(1) EWMA anomaly detection.
  */
 fun Application.relayModule(
     rateLimitConfig: RelayRateLimitConfig = RelayRateLimitConfig(),
+    anomalyConfig: RelayAnomalyConfig = RelayAnomalyConfig(),
     clock: () -> Long = System::currentTimeMillis,
 ) {
     val rooms = ConcurrentHashMap<String, PartyRoom>()
@@ -133,7 +135,16 @@ fun Application.relayModule(
             }
 
             val room = rooms.compute(code) { _, existing ->
-                existing ?: PartyRoom(code = code, secret = secret)
+                existing ?: PartyRoom(
+                    code = code,
+                    secret = secret,
+                    anomalyEngine = MultivariateEwmaEngine(
+                        alpha = anomalyConfig.alpha,
+                        k = anomalyConfig.k,
+                        minSamples = anomalyConfig.minSamples,
+                        minStddev = anomalyConfig.minStddev,
+                    ),
+                )
             }!!
 
             if (!constantTimeEquals(room.secret, secret)) {
@@ -175,6 +186,19 @@ fun Application.relayModule(
                     if (!frameLimiter.tryAcquire(memberId)) {
                         close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "rate limit exceeded"))
                         break
+                    }
+
+                    if (anomalyConfig.enabled) {
+                        val eval = room.anomalyEngine.processVector(
+                            mapOf(
+                                "frameBytes" to frame.data.size.toDouble(),
+                                "roomMembers" to room.members.size.toDouble(),
+                            )
+                        )
+                        if (eval.isAnomalous) {
+                            close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "anomalous traffic detected"))
+                            break
+                        }
                     }
 
                     member.lastSeenMs = clock()

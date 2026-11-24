@@ -281,4 +281,47 @@ class RelayApplicationTest {
             assertTrue(secondReason.message.contains("rate limit exceeded"))
         }
     }
+
+    @Test
+    fun ewmaAnomalyDetectorDisconnectsSuddenOpaquePayloadSpike() = testApplication {
+        application {
+            relayModule(
+                rateLimitConfig = RelayRateLimitConfig(
+                    maxRequestsPerWindow = 50,
+                    maxFramesPerWindow = 100,
+                ),
+                anomalyConfig = RelayAnomalyConfig(
+                    enabled = true,
+                    alpha = 0.1,
+                    k = 3.0,
+                    minSamples = 5,
+                    minStddev = 1.0,
+                ),
+            )
+        }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+        wsClient.webSocket(
+            urlString = "/party/ewma-room",
+            request = { header(HEADER_RELEVANT_HISTORY_PROP, "ewma-secret") },
+        ) {
+            send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-ewma"))))
+            withTimeout(5_000) { incoming.receive() } // welcome
+            withTimeout(5_000) { incoming.receive() } // presence
+
+            // Establish steady baseline with 6 small heartbeat frames
+            repeat(6) { idx ->
+                send(Frame.Text(relayJson.encodeToString(Heartbeat.serializer(), Heartbeat(atMs = idx.toLong()))))
+                withTimeout(5_000) { incoming.receive() }
+            }
+
+            // Send sudden large opaque ciphertext spike -> EWMA disconnects without inspecting contents
+            val oversizedOpaque = "X".repeat(8_192)
+            send(Frame.Text(relayJson.encodeToString(RelayPayload.serializer(), RelayPayload(payload = oversizedOpaque))))
+            val reason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+            assertTrue(reason.message.contains("anomalous traffic detected"))
+        }
+    }
 }
