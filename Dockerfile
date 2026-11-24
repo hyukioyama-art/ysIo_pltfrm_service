@@ -3,7 +3,7 @@
 # Build do container SEM Android SDK: empacota o APK já gerado no workspace.
 # Pré-requisito: app/build/outputs/apk/debug/app-debug.apk existir.
 
-FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS artifact
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS artifact
 WORKDIR /artifact
 COPY app/build/outputs/apk/debug/app-debug.apk ./MyApplication-debug.apk
 CMD ["sh", "-c", "ls -lah /artifact && tail -f /dev/null"]
