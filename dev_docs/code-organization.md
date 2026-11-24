@@ -32,8 +32,7 @@ When moving a class that is widely used, prefer:
 `InMemoryRelationGraph` moved to:
 - `com.example.myapplication.data.relationships.InMemoryRelationGraph`
 
-A temporary deprecated `typealias` remains at:
-- `com.example.myapplication.data.InMemoryRelationGraph`
+The temporary `@Deprecated typealias` shims (including `data.InMemoryRelationGraph`) were pruned after `v0.2.1` was tagged on `main`.
 
 ## When to remove compatibility aliases
 - After at least one stable release that contains the new package.

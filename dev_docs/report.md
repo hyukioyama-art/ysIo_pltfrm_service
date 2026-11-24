@@ -20,6 +20,9 @@
 - Refactored `Application.kt` into `Application.relayModule(...)` with per-module `PartyRoom` state, constant-time secret comparison (`MessageDigest.isEqual`), and bounded `maxFrameSize` (64 KiB default).
 - Converged `chore/split-android` onto `main`, tagged `v0.2.1`, and retired `chore/split-dart`.
 
+#### Removed
+- Pruned all 7 `@Deprecated typealias` migration shims (`domain.interfaces.ServiceInterfaces.kt`, `domain.models.NodeModels.kt`, `data.StandardAccessControlService.kt`, `data.BasicAutoExclusionEngine.kt`, `data.MockAuthService.kt`, `data.ServiceHealthClient.kt`, `data.InMemoryRelationGraph.kt`) and deprecated `ArchitectureTest.kt` after tagging `v0.2.1` on `main`.
+
 #### Fixed
 - Resolved latent `kotlinx.serialization` failure on `GET /health` caused by untyped `Map<String, Any>` responses.
 
@@ -129,6 +132,5 @@
 - Verified: `:relay:test` succeeded — 7/7 tests passing (2026-11-24).
 
 ## Next engineering steps
-- Prune the 7 `@Deprecated typealias` compatibility shims and deprecated `ArchitectureTest.kt` (now that `v0.2.1` is tagged on `main`).
 - Graduate $O(1)$ EWMA anomaly detection into `:relay` for room/connection flood detection without inspecting ciphertext.
 - Add CI workflow(s) to run `:relay:test` and `:app:testDebugUnitTest` on PRs.
