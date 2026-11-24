@@ -60,3 +60,11 @@ data class RelayPayload(
      */
     val payload: String,
 ) : WsMessage()
+
+@Serializable
+data class HealthResponse(
+    val ok: Boolean,
+    val service: String? = null,
+    val timeMs: Long? = null,
+    val error: String? = null,
+)

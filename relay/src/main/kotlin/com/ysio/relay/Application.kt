@@ -6,6 +6,7 @@ import io.ktor.server.application.*
 import io.ktor.server.engine.*
 import io.ktor.server.netty.*
 import io.ktor.server.plugins.contentnegotiation.*
+import io.ktor.server.plugins.origin
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.websocket.*
@@ -14,14 +15,16 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
-private const val HEADER_RELEVANT_HISTORY_PROP = "X-Relevant-History-Prop"
+internal const val HEADER_RELEVANT_HISTORY_PROP = "X-Relevant-History-Prop"
 
-private val json = Json {
+internal val relayJson = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
 }
@@ -40,161 +43,206 @@ private data class PartyRoom(
     val members: MutableSet<Member> = CopyOnWriteArraySet(),
 )
 
-private val rooms = ConcurrentHashMap<String, PartyRoom>()
-
 fun main() {
     val port = (System.getenv("YSIO_RELAY_PORT") ?: "8080").toIntOrNull() ?: 8080
     val host = System.getenv("YSIO_RELAY_HOST") ?: "0.0.0.0"
 
     embeddedServer(Netty, port = port, host = host) {
-        install(ContentNegotiation) {
-            json(
-                json
+        relayModule()
+    }.start(wait = true)
+}
+
+/**
+ * Stateless, ciphertext-opaque Ktor relay module.
+ * Enforces fail-closed `X-Relevant-History-Prop` verification, isolated [PartyRoom]
+ * broadcast domains, and boundary rate limiting.
+ */
+fun Application.relayModule(
+    rateLimitConfig: RelayRateLimitConfig = RelayRateLimitConfig(),
+    clock: () -> Long = System::currentTimeMillis,
+) {
+    val rooms = ConcurrentHashMap<String, PartyRoom>()
+    val requestLimiter = FixedWindowRateLimiter(
+        windowMs = rateLimitConfig.windowMs,
+        maxEvents = rateLimitConfig.maxRequestsPerWindow,
+        clock = clock,
+    )
+    val frameLimiter = FixedWindowRateLimiter(
+        windowMs = rateLimitConfig.windowMs,
+        maxEvents = rateLimitConfig.maxFramesPerWindow,
+        clock = clock,
+    )
+
+    install(ContentNegotiation) {
+        json(relayJson)
+    }
+
+    install(WebSockets) {
+        pingPeriod = Duration.ofSeconds(15)
+        timeout = Duration.ofSeconds(30)
+        maxFrameSize = rateLimitConfig.maxFrameBytes
+        masking = false
+    }
+
+    routing {
+        get("/health") {
+            val clientKey = call.clientBoundaryKey()
+            if (!requestLimiter.tryAcquire("http:$clientKey")) {
+                call.respond(
+                    HttpStatusCode.TooManyRequests,
+                    HealthResponse(ok = false, error = "rate limit exceeded")
+                )
+                return@get
+            }
+
+            val prop = call.request.headers[HEADER_RELEVANT_HISTORY_PROP]
+            if (prop.isNullOrBlank()) {
+                call.respond(
+                    HttpStatusCode.BadRequest,
+                    HealthResponse(ok = false, error = "missing $HEADER_RELEVANT_HISTORY_PROP")
+                )
+                return@get
+            }
+
+            call.respond(
+                HealthResponse(
+                    ok = true,
+                    service = "ysio-relay",
+                    timeMs = clock(),
+                )
             )
         }
 
-        install(WebSockets) {
-            pingPeriod = Duration.ofSeconds(15)
-            timeout = Duration.ofSeconds(30)
-            maxFrameSize = Long.MAX_VALUE
-            masking = false
-        }
+        webSocket("/party/{code}") {
+            val clientKey = call.clientBoundaryKey()
+            if (!requestLimiter.tryAcquire("ws:$clientKey")) {
+                close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "rate limit exceeded"))
+                return@webSocket
+            }
 
-        routing {
-            get("/health") {
-                val prop = call.request.headers[HEADER_RELEVANT_HISTORY_PROP]
-                if (prop.isNullOrBlank()) {
-                    call.respond(
-                        HttpStatusCode.BadRequest,
-                        mapOf("ok" to false, "error" to "missing $HEADER_RELEVANT_HISTORY_PROP")
-                    )
-                    return@get
-                }
+            val code = call.parameters["code"]?.trim().orEmpty()
+            if (code.isBlank()) {
+                close(CloseReason(CloseReason.Codes.CANNOT_ACCEPT, "missing party code"))
+                return@webSocket
+            }
 
-                call.respond(
-                    mapOf(
-                        "ok" to true,
-                        "service" to "ysio-relay",
-                        "timeMs" to System.currentTimeMillis()
+            val secret = call.request.headers[HEADER_RELEVANT_HISTORY_PROP]?.trim().orEmpty()
+            if (secret.isBlank()) {
+                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "missing $HEADER_RELEVANT_HISTORY_PROP"))
+                return@webSocket
+            }
+
+            val room = rooms.compute(code) { _, existing ->
+                existing ?: PartyRoom(code = code, secret = secret)
+            }!!
+
+            if (!constantTimeEquals(room.secret, secret)) {
+                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "invalid party secret"))
+                return@webSocket
+            }
+
+            val memberId = UUID.randomUUID().toString()
+            val connectedAt = clock()
+            var member: Member? = null
+
+            try {
+                // Expect an initial hello, but don't hard-fail if client sends non-hello or closes.
+                val hello = receiveDeserializedOrNull<ClientHello>()
+                val deviceId = hello?.deviceId ?: (call.request.headers["X-Device-Id"] ?: memberId)
+                val displayName = hello?.displayName
+
+                member = Member(
+                    memberId = memberId,
+                    deviceId = deviceId,
+                    displayName = displayName,
+                    lastSeenMs = connectedAt,
+                    session = this,
+                )
+
+                room.members.add(member)
+
+                sendSerialized(
+                    ServerWelcome(
+                        partyCode = code,
+                        memberId = memberId,
+                        serverTimeMs = clock(),
                     )
                 )
-            }
 
-            webSocket("/party/{code}") {
-                val code = call.parameters["code"]?.trim().orEmpty()
-                if (code.isBlank()) {
-                    close(CloseReason(CloseReason.Codes.CANNOT_ACCEPT, "missing party code"))
-                    return@webSocket
-                }
+                broadcastPresence(room)
 
-                val secret = call.request.headers[HEADER_RELEVANT_HISTORY_PROP]?.trim().orEmpty()
-                if (secret.isBlank()) {
-                    close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "missing $HEADER_RELEVANT_HISTORY_PROP"))
-                    return@webSocket
-                }
-
-                val room = rooms.compute(code) { _, existing ->
-                    when {
-                        existing == null -> PartyRoom(code = code, secret = secret)
-                        existing.secret == secret -> existing
-                        else -> existing
+                for (frame in incoming) {
+                    if (!frameLimiter.tryAcquire(memberId)) {
+                        close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "rate limit exceeded"))
+                        break
                     }
-                }!!
 
-                if (room.secret != secret) {
-                    close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "invalid party secret"))
-                    return@webSocket
-                }
+                    member.lastSeenMs = clock()
+                    if (frame !is Frame.Text) continue
 
-                val memberId = UUID.randomUUID().toString()
-                val connectedAt = System.currentTimeMillis()
+                    val rawText = frame.readText()
+                    val jsonElement = runCatching { relayJson.parseToJsonElement(rawText) }.getOrNull()
+                        ?: continue
+                    val t = jsonElement.jsonObject["t"]?.jsonPrimitive?.contentOrNull
 
-                var member: Member? = null
+                    when (t) {
+                        "heartbeat" -> {
+                            sendSerialized(Heartbeat(atMs = clock()))
+                        }
 
-                try {
-                    // Expect an initial hello, but don't hard-fail (keeps early testing easy).
-                    val hello = receiveDeserializedOrNull<ClientHello>()
-                    val deviceId = hello?.deviceId ?: (call.request.headers["X-Device-Id"] ?: memberId)
-                    val displayName = hello?.displayName
+                        "relay" -> {
+                            val payload = runCatching {
+                                relayJson.decodeFromString(RelayPayload.serializer(), rawText)
+                            }.getOrNull() ?: continue
 
-                    member = Member(
-                        memberId = memberId,
-                        deviceId = deviceId,
-                        displayName = displayName,
-                        lastSeenMs = connectedAt,
-                        session = this,
-                    )
+                            relayToOthers(room, fromMemberId = memberId, payload = payload)
+                        }
 
-                    room.members.add(member)
-
-                    sendSerialized(
-                        ServerWelcome(
-                            partyCode = code,
-                            memberId = memberId,
-                            serverTimeMs = System.currentTimeMillis(),
-                        )
-                    )
-
-                    broadcastPresence(room)
-
-                    for (frame in incoming) {
-                        member.lastSeenMs = System.currentTimeMillis()
-
-                        if (frame !is Frame.Text) continue
-
-                        // Relay known envelope types; if unknown, ignore.
-                        val jsonElement = runCatching { json.parseToJsonElement(frame.readText()) }.getOrNull()
-                            ?: continue
-                        val t = jsonElement.jsonObject["t"]?.jsonPrimitive?.contentOrNull
-
-                        when (t) {
-                            "heartbeat" -> {
-                                // no-op; lastSeen already updated
-                                sendSerialized(Heartbeat(atMs = System.currentTimeMillis()))
-                            }
-
-                            "relay" -> {
-                                // forward to other members as-is
-                                val payloadText = frame.readText()
-                                val payload = runCatching { json.decodeFromString(RelayPayload.serializer(), payloadText) }.getOrNull()
-                                    ?: continue
-
-                                relayToOthers(room, fromMemberId = memberId, payload = payload)
-                            }
-
-                            else -> {
-                                // Ignore unsupported message types in MVP.
-                            }
+                        else -> {
+                            // Ignore unsupported message types in MVP.
                         }
                     }
-                } finally {
-                    if (member != null) {
-                        room.members.remove(member)
-                        if (room.members.isEmpty()) {
-                            rooms.remove(code)
-                        } else {
-                            broadcastPresence(room)
-                        }
+                }
+            } finally {
+                frameLimiter.clear(memberId)
+                if (member != null) {
+                    room.members.remove(member)
+                    if (room.members.isEmpty()) {
+                        rooms.remove(code, room)
+                    } else {
+                        broadcastPresence(room)
                     }
                 }
             }
         }
-    }.start(wait = true)
+    }
+}
+
+private fun ApplicationCall.clientBoundaryKey(): String {
+    val forwarded = request.headers["X-Forwarded-For"]?.substringBefore(",")?.trim()
+    return if (!forwarded.isNullOrBlank()) forwarded else request.origin.remoteAddress
+}
+
+private fun constantTimeEquals(expected: String, actual: String): Boolean {
+    return MessageDigest.isEqual(
+        expected.toByteArray(StandardCharsets.UTF_8),
+        actual.toByteArray(StandardCharsets.UTF_8),
+    )
 }
 
 private suspend inline fun <reified T> DefaultWebSocketServerSession.receiveDeserializedOrNull(): T? {
     val frame = runCatching { incoming.receive() }.getOrNull() ?: return null
     if (frame !is Frame.Text) return null
-    return runCatching { json.decodeFromString<T>(frame.readText()) }.getOrNull()
+    return runCatching { relayJson.decodeFromString<T>(frame.readText()) }.getOrNull()
 }
 
 private suspend fun DefaultWebSocketServerSession.sendSerialized(message: WsMessage) {
     val text = when (message) {
-        is ClientHello -> json.encodeToString(ClientHello.serializer(), message)
-        is ServerWelcome -> json.encodeToString(ServerWelcome.serializer(), message)
-        is PresenceUpdate -> json.encodeToString(PresenceUpdate.serializer(), message)
-        is Heartbeat -> json.encodeToString(Heartbeat.serializer(), message)
-        is RelayPayload -> json.encodeToString(RelayPayload.serializer(), message)
+        is ClientHello -> relayJson.encodeToString(ClientHello.serializer(), message)
+        is ServerWelcome -> relayJson.encodeToString(ServerWelcome.serializer(), message)
+        is PresenceUpdate -> relayJson.encodeToString(PresenceUpdate.serializer(), message)
+        is Heartbeat -> relayJson.encodeToString(Heartbeat.serializer(), message)
+        is RelayPayload -> relayJson.encodeToString(RelayPayload.serializer(), message)
     }
     send(Frame.Text(text))
 }
@@ -209,7 +257,7 @@ private suspend fun broadcastPresence(room: PartyRoom) {
         )
     }
     val msg = PresenceUpdate(members = members)
-    val text = json.encodeToString(PresenceUpdate.serializer(), msg)
+    val text = relayJson.encodeToString(PresenceUpdate.serializer(), msg)
 
     room.members.forEach { m ->
         runCatching { m.session.send(Frame.Text(text)) }
@@ -217,7 +265,7 @@ private suspend fun broadcastPresence(room: PartyRoom) {
 }
 
 private suspend fun relayToOthers(room: PartyRoom, fromMemberId: String, payload: RelayPayload) {
-    val text = json.encodeToString(RelayPayload.serializer(), payload)
+    val text = relayJson.encodeToString(RelayPayload.serializer(), payload)
     room.members.forEach { m ->
         if (m.memberId == fromMemberId) return@forEach
         runCatching { m.session.send(Frame.Text(text)) }

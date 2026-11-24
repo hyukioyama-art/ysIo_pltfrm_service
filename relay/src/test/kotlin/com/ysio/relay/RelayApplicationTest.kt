@@ -1,0 +1,284 @@
+package com.ysio.relay
+
+import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
+import io.ktor.client.plugins.websocket.webSocket
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.testing.testApplication
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.Frame
+import io.ktor.websocket.readText
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class RelayApplicationTest {
+
+    @Test
+    fun healthEndpointFailsClosedWithoutRelevantHistoryHeader() = testApplication {
+        application { relayModule() }
+
+        val missing = client.get("/health")
+        assertEquals(HttpStatusCode.BadRequest, missing.status)
+        assertTrue(missing.bodyAsText().contains(HEADER_RELEVANT_HISTORY_PROP))
+
+        val blank = client.get("/health") {
+            header(HEADER_RELEVANT_HISTORY_PROP, "   ")
+        }
+        assertEquals(HttpStatusCode.BadRequest, blank.status)
+
+        val valid = client.get("/health") {
+            header(HEADER_RELEVANT_HISTORY_PROP, "valid-history-prop")
+        }
+        assertEquals(HttpStatusCode.OK, valid.status)
+        assertTrue(valid.bodyAsText().contains("ysio-relay"))
+    }
+
+    @Test
+    fun websocketFailsClosedWithoutRelevantHistoryHeader() = testApplication {
+        application { relayModule() }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+        wsClient.webSocket("/party/alpha") {
+            val reason = closeReason.await()
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+            assertTrue(reason.message.contains(HEADER_RELEVANT_HISTORY_PROP))
+        }
+    }
+
+    @Test
+    fun websocketRejectsMismatchedRoomSecret() = testApplication {
+        application { relayModule() }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+        coroutineScope {
+            val roomReady = CompletableDeferred<Unit>()
+            val releaseOwner = CompletableDeferred<Unit>()
+
+            val ownerJob = async {
+                wsClient.webSocket(
+                    urlString = "/party/secret-room",
+                    request = { header(HEADER_RELEVANT_HISTORY_PROP, "correct-secret-123") },
+                ) {
+                    send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-owner"))))
+                    val welcomeFrame = withTimeout(5_000) { incoming.receive() as Frame.Text }
+                    assertTrue(welcomeFrame.readText().contains("\"t\":\"welcome\""))
+                    // consume initial presence
+                    withTimeout(5_000) { incoming.receive() as Frame.Text }
+                    roomReady.complete(Unit)
+                    releaseOwner.await()
+                }
+            }
+
+            roomReady.await()
+
+            wsClient.webSocket(
+                urlString = "/party/secret-room",
+                request = { header(HEADER_RELEVANT_HISTORY_PROP, "wrong-secret-999") },
+            ) {
+                val reason = closeReason.await()
+                assertNotNull(reason)
+                assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+                assertTrue(reason.message.contains("invalid party secret"))
+            }
+
+            releaseOwner.complete(Unit)
+            ownerJob.await()
+        }
+    }
+
+    @Test
+    fun opaqueRelayPayloadBroadcastsWithinRoomAndIsolatesOtherRooms() = testApplication {
+        application { relayModule() }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+        val opaqueCiphertext = "enc:v1:AES256GCM:9f8e7d6c5b4a==/opaque-blob"
+
+        var memberBReceived: RelayPayload? = null
+        var roomBOtherReceived: Frame? = null
+
+        coroutineScope {
+            val roomBReady = CompletableDeferred<Unit>()
+            val memberBReady = CompletableDeferred<Unit>()
+            val doneSignal = CompletableDeferred<Unit>()
+
+            val roomBJob = async {
+                wsClient.webSocket(
+                    urlString = "/party/room-B",
+                    request = { header(HEADER_RELEVANT_HISTORY_PROP, "secret-B") },
+                ) {
+                    send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-roomB"))))
+                    withTimeout(5_000) { incoming.receive() } // welcome
+                    withTimeout(5_000) { incoming.receive() } // presence
+                    roomBReady.complete(Unit)
+                    roomBOtherReceived = withTimeoutOrNull(400) { incoming.receive() }
+                    doneSignal.await()
+                }
+            }
+
+            val memberBJob = async {
+                wsClient.webSocket(
+                    urlString = "/party/room-A",
+                    request = { header(HEADER_RELEVANT_HISTORY_PROP, "secret-A") },
+                ) {
+                    send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-B"))))
+                    withTimeout(5_000) { incoming.receive() } // welcome
+                    withTimeout(5_000) { incoming.receive() } // initial presence (1 member)
+                    memberBReady.complete(Unit)
+
+                    // Wait for relay frame (skipping presence update when member A joins)
+                    withTimeout(5_000) {
+                        while (memberBReceived == null) {
+                            val frame = incoming.receive()
+                            if (frame is Frame.Text) {
+                                val text = frame.readText()
+                                if (text.contains("\"t\":\"relay\"")) {
+                                    memberBReceived = relayJson.decodeFromString(RelayPayload.serializer(), text)
+                                }
+                            }
+                        }
+                    }
+                    doneSignal.await()
+                }
+            }
+
+            roomBReady.await()
+            memberBReady.await()
+
+            wsClient.webSocket(
+                urlString = "/party/room-A",
+                request = { header(HEADER_RELEVANT_HISTORY_PROP, "secret-A") },
+            ) {
+                send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-A"))))
+                withTimeout(5_000) { incoming.receive() } // welcome
+                withTimeout(5_000) { incoming.receive() } // presence (2 members)
+
+                // Send opaque ciphertext payload
+                val outgoing = RelayPayload(payload = opaqueCiphertext)
+                send(Frame.Text(relayJson.encodeToString(RelayPayload.serializer(), outgoing)))
+
+                // Verify sender does NOT receive its own relay echo; heartbeat should still reply
+                send(Frame.Text(relayJson.encodeToString(Heartbeat.serializer(), Heartbeat(atMs = 1L))))
+                val reply = withTimeout(5_000) { incoming.receive() as Frame.Text }
+                assertTrue(reply.readText().contains("\"t\":\"heartbeat\""), "Sender should get heartbeat, not self-echo")
+            }
+
+            doneSignal.complete(Unit)
+            memberBJob.await()
+            roomBJob.await()
+        }
+
+        assertNotNull(memberBReceived, "Member B in room-A must receive opaque relay payload")
+        assertEquals(opaqueCiphertext, memberBReceived?.payload)
+        assertNull(roomBOtherReceived, "Isolated room-B must never receive frames from room-A")
+    }
+
+    @Test
+    fun httpBoundaryRateLimitEnforces429AndResetsAfterWindow() = testApplication {
+        val fakeClock = AtomicLong(1_000L)
+        application {
+            relayModule(
+                rateLimitConfig = RelayRateLimitConfig(
+                    windowMs = 5_000L,
+                    maxRequestsPerWindow = 2,
+                ),
+                clock = { fakeClock.get() },
+            )
+        }
+
+        val r1 = client.get("/health") { header(HEADER_RELEVANT_HISTORY_PROP, "ok") }
+        val r2 = client.get("/health") { header(HEADER_RELEVANT_HISTORY_PROP, "ok") }
+        val r3 = client.get("/health") { header(HEADER_RELEVANT_HISTORY_PROP, "ok") }
+
+        assertEquals(HttpStatusCode.OK, r1.status)
+        assertEquals(HttpStatusCode.OK, r2.status)
+        assertEquals(HttpStatusCode.TooManyRequests, r3.status)
+
+        // Advance clock past window boundary
+        fakeClock.addAndGet(5_000L)
+        val r4 = client.get("/health") { header(HEADER_RELEVANT_HISTORY_PROP, "ok") }
+        assertEquals(HttpStatusCode.OK, r4.status)
+    }
+
+    @Test
+    fun websocketFrameRateLimitClosesExcessiveSession() = testApplication {
+        val fakeClock = AtomicLong(10_000L)
+        application {
+            relayModule(
+                rateLimitConfig = RelayRateLimitConfig(
+                    windowMs = 10_000L,
+                    maxRequestsPerWindow = 10,
+                    maxFramesPerWindow = 2,
+                ),
+                clock = { fakeClock.get() },
+            )
+        }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+        wsClient.webSocket(
+            urlString = "/party/flood-room",
+            request = { header(HEADER_RELEVANT_HISTORY_PROP, "flood-secret") },
+        ) {
+            send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-flood"))))
+            withTimeout(5_000) { incoming.receive() } // welcome
+            withTimeout(5_000) { incoming.receive() } // presence
+
+            // 2 frames allowed inside window
+            send(Frame.Text(relayJson.encodeToString(Heartbeat.serializer(), Heartbeat(atMs = 1L))))
+            withTimeout(5_000) { incoming.receive() }
+            send(Frame.Text(relayJson.encodeToString(Heartbeat.serializer(), Heartbeat(atMs = 2L))))
+            withTimeout(5_000) { incoming.receive() }
+
+            // 3rd frame exceeds maxFramesPerWindow=2 -> server closes with VIOLATED_POLICY
+            send(Frame.Text(relayJson.encodeToString(Heartbeat.serializer(), Heartbeat(atMs = 3L))))
+            val reason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+            assertTrue(reason.message.contains("rate limit exceeded"))
+        }
+    }
+
+    @Test
+    fun websocketHandshakeBoundaryRateLimitRejectsWithTryAgainLater() = testApplication {
+        val fakeClock = AtomicLong(20_000L)
+        application {
+            relayModule(
+                rateLimitConfig = RelayRateLimitConfig(
+                    windowMs = 10_000L,
+                    maxRequestsPerWindow = 1,
+                ),
+                clock = { fakeClock.get() },
+            )
+        }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+        // 1st handshake consumes the quota (even when missing header)
+        wsClient.webSocket("/party/rl-room") {
+            val firstReason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(firstReason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, firstReason.code)
+        }
+
+        // 2nd handshake in same window is rejected at the boundary with TRY_AGAIN_LATER
+        wsClient.webSocket(
+            urlString = "/party/rl-room",
+            request = { header(HEADER_RELEVANT_HISTORY_PROP, "valid-secret") },
+        ) {
+            val secondReason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(secondReason)
+            assertEquals(CloseReason.Codes.TRY_AGAIN_LATER.code, secondReason.code)
+            assertTrue(secondReason.message.contains("rate limit exceeded"))
+        }
+    }
+}
