@@ -6,7 +6,8 @@ on:
   pull_request:
 
 jobs:
-  build:
+  relay-ci:
+    name: Relay JVM + SecretScan (Decoupled)
     runs-on: ubuntu-latest
 
     steps:
@@ -22,10 +23,34 @@ jobs:
       - name: Gradle cache
         uses: gradle/actions/setup-gradle@v3
 
-      - name: Update FILELIST.md (self-hosted audit)
+      - name: Verify FILELIST.md (deterministic audit)
         run: |
           bash scripts/update-filelist.sh
           git diff --exit-code FILELIST.md
+
+      - name: Secret scan + Relay tests + installDist (no Android SDK)
+        env:
+          ANDROID_HOME: ""
+          ANDROID_SDK_ROOT: ""
+        run: ./gradlew --no-daemon -PskipAndroid=true secretScan :relay:test :relay:installDist
+
+  build:
+    name: Android APK + Full Unit Tests
+    runs-on: ubuntu-latest
+    needs: relay-ci
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Gradle cache
+        uses: gradle/actions/setup-gradle@v3
 
       - name: Secret scan (fail fast)
         run: ./gradlew --no-daemon secretScan
@@ -38,7 +63,7 @@ jobs:
           DEVICE_ID: ${{ secrets.DEVICE_ID }}
           APP_VERSION: ${{ github.sha }}
         run: |
-          ./gradlew --no-daemon clean :app:assembleDebug :app:testDebugUnitTest
+          ./gradlew --no-daemon clean :relay:test :app:assembleDebug :app:testDebugUnitTest
 
       - name: Upload APK (debug)
         uses: actions/upload-artifact@v4

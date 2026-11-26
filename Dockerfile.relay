@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1
+
+# Stateless, ciphertext-opaque Ktor `:relay` runtime image (JRE 21 Alpine).
+# Prerequisite: `./gradlew --no-daemon -PskipAndroid=true :relay:installDist`
+# materializing `relay/build/install/relay/`.
+
+FROM eclipse-temurin:21-jre-alpine@sha256:ac05c3c42b7c2f1a52c9bd52f01041fa1958231b15ebeae7420429cbc5baf474 AS runtime
+
+RUN addgroup -S -g 10001 ysio && adduser -S -u 10001 -G ysio -H -s /sbin/nologin ysio
+
+WORKDIR /opt/ysio-relay
+COPY --chown=ysio:ysio relay/build/install/relay/ ./
+RUN chmod 0755 /opt/ysio-relay/bin/relay
+
+USER 10001:10001
+
+ENV YSIO_RELAY_HOST=0.0.0.0 \
+    YSIO_RELAY_PORT=8080
+
+EXPOSE 8080
+
+ENTRYPOINT ["/opt/ysio-relay/bin/relay"]

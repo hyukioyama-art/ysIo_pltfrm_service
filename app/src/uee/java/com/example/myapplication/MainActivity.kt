@@ -66,11 +66,12 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnAuth.setOnClickListener {
             lifecycleScope.launch {
-                // Mock: aceita qualquer credencial não vazia
+                // Mock: aceita qualquer credencial não vazia (nonce efêmero de sessão local)
+                val ephemeralSessionNonce = java.util.UUID.randomUUID().toString()
                 val token = authService.authenticate(
                     Credentials(
                         identifier = "user",
-                        secret = "local-session"
+                        secret = ephemeralSessionNonce
                     )
                 )
 

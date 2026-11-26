@@ -21,6 +21,7 @@ import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Semaphore
 
 internal const val HEADER_RELEVANT_HISTORY_PROP = "X-Relevant-History-Prop"
 
@@ -47,31 +48,60 @@ private data class PartyRoom(
 fun main() {
     val port = (System.getenv("YSIO_RELAY_PORT") ?: "8080").toIntOrNull() ?: 8080
     val host = System.getenv("YSIO_RELAY_HOST") ?: "0.0.0.0"
+    val trustedProxies = System.getenv("YSIO_RELAY_TRUSTED_PROXIES")
+        ?.split(",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.toSet()
+        ?: emptySet()
+    val minSecretLen = (System.getenv("YSIO_RELAY_MIN_SECRET_LEN")?.toIntOrNull() ?: 16).coerceAtLeast(1)
+    val maxActiveRooms = (System.getenv("YSIO_RELAY_MAX_ACTIVE_ROOMS")?.toIntOrNull() ?: 1_024).coerceAtLeast(1)
+    val creationToken = System.getenv("YSIO_RELAY_CREATION_TOKEN")?.trim()?.takeIf { it.isNotEmpty() }
+    val maxBuckets = (System.getenv("YSIO_RELAY_MAX_BUCKETS")?.toIntOrNull() ?: 10_000).coerceAtLeast(1)
+
+    val rateLimitConfig = RelayRateLimitConfig(
+        maxBuckets = maxBuckets,
+    )
+    val securityConfig = RelaySecurityConfig(
+        trustedProxyCidrs = trustedProxies,
+        minSecretLength = minSecretLen,
+        maxActiveRooms = maxActiveRooms,
+        roomCreationToken = creationToken,
+    )
 
     embeddedServer(Netty, port = port, host = host) {
-        relayModule()
+        relayModule(
+            rateLimitConfig = rateLimitConfig,
+            securityConfig = securityConfig,
+        )
     }.start(wait = true)
 }
 
 /**
  * Stateless, ciphertext-opaque Ktor relay module.
- * Enforces fail-closed `X-Relevant-History-Prop` verification, isolated [PartyRoom]
- * broadcast domains, boundary rate limiting, and O(1) EWMA anomaly detection.
+ * Enforces fail-closed `X-Relevant-History-Prop` verification, trusted-proxy CIDR gating on
+ * `X-Forwarded-For`, anti-squatting [PartyRoom] creation bounds, bounded rate-limit buckets,
+ * and O(1) EWMA anomaly detection.
  */
 fun Application.relayModule(
     rateLimitConfig: RelayRateLimitConfig = RelayRateLimitConfig(),
     anomalyConfig: RelayAnomalyConfig = RelayAnomalyConfig(),
+    securityConfig: RelaySecurityConfig = RelaySecurityConfig(),
     clock: () -> Long = System::currentTimeMillis,
 ) {
     val rooms = ConcurrentHashMap<String, PartyRoom>()
+    val activeRoomPermits = Semaphore(securityConfig.maxActiveRooms)
+    val proxyMatcher = TrustedProxyMatcher(securityConfig.trustedProxyCidrs)
     val requestLimiter = FixedWindowRateLimiter(
         windowMs = rateLimitConfig.windowMs,
         maxEvents = rateLimitConfig.maxRequestsPerWindow,
+        maxBuckets = rateLimitConfig.maxBuckets,
         clock = clock,
     )
     val frameLimiter = FixedWindowRateLimiter(
         windowMs = rateLimitConfig.windowMs,
         maxEvents = rateLimitConfig.maxFramesPerWindow,
+        maxBuckets = rateLimitConfig.maxBuckets,
         clock = clock,
     )
 
@@ -88,7 +118,7 @@ fun Application.relayModule(
 
     routing {
         get("/health") {
-            val clientKey = call.clientBoundaryKey()
+            val clientKey = call.clientBoundaryKey(proxyMatcher)
             if (!requestLimiter.tryAcquire("http:$clientKey")) {
                 call.respond(
                     HttpStatusCode.TooManyRequests,
@@ -116,15 +146,15 @@ fun Application.relayModule(
         }
 
         webSocket("/party/{code}") {
-            val clientKey = call.clientBoundaryKey()
+            val clientKey = call.clientBoundaryKey(proxyMatcher)
             if (!requestLimiter.tryAcquire("ws:$clientKey")) {
                 close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "rate limit exceeded"))
                 return@webSocket
             }
 
             val code = call.parameters["code"]?.trim().orEmpty()
-            if (code.isBlank()) {
-                close(CloseReason(CloseReason.Codes.CANNOT_ACCEPT, "missing party code"))
+            if (code.isBlank() || code.length > securityConfig.maxPartyCodeLength) {
+                close(CloseReason(CloseReason.Codes.CANNOT_ACCEPT, "invalid party code"))
                 return@webSocket
             }
 
@@ -133,21 +163,57 @@ fun Application.relayModule(
                 close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "missing $HEADER_RELEVANT_HISTORY_PROP"))
                 return@webSocket
             }
+            if (secret.length < securityConfig.minSecretLength) {
+                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "party secret too short"))
+                return@webSocket
+            }
+
+            val providedCreationToken = call.request.headers[HEADER_RELAY_CREATION_GATE]?.trim().orEmpty()
+            var creationRejection: CloseReason? = null
 
             val room = rooms.compute(code) { _, existing ->
-                existing ?: PartyRoom(
-                    code = code,
-                    secret = secret,
-                    anomalyEngine = MultivariateEwmaEngine(
-                        alpha = anomalyConfig.alpha,
-                        k = anomalyConfig.k,
-                        minSamples = anomalyConfig.minSamples,
-                        minStddev = anomalyConfig.minStddev,
-                    ),
-                )
-            }!!
+                if (existing != null) {
+                    existing
+                } else {
+                    val requiredToken = securityConfig.roomCreationToken
+                    if (requiredToken != null &&
+                        (providedCreationToken.isEmpty() || !constantTimeEquals(requiredToken, providedCreationToken))
+                    ) {
+                        creationRejection = CloseReason(
+                            CloseReason.Codes.VIOLATED_POLICY,
+                            "unauthorized room creation"
+                        )
+                        null
+                    } else if (!activeRoomPermits.tryAcquire()) {
+                        creationRejection = CloseReason(
+                            CloseReason.Codes.TRY_AGAIN_LATER,
+                            "max active rooms reached"
+                        )
+                        null
+                    } else {
+                        PartyRoom(
+                            code = code,
+                            secret = secret,
+                            anomalyEngine = MultivariateEwmaEngine(
+                                alpha = anomalyConfig.alpha,
+                                k = anomalyConfig.k,
+                                minSamples = anomalyConfig.minSamples,
+                                minStddev = anomalyConfig.minStddev,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            if (room == null) {
+                close(creationRejection ?: CloseReason(CloseReason.Codes.VIOLATED_POLICY, "room unavailable"))
+                return@webSocket
+            }
 
             if (!constantTimeEquals(room.secret, secret)) {
+                if (room.members.isEmpty() && rooms.remove(code, room)) {
+                    activeRoomPermits.release()
+                }
                 close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "invalid party secret"))
                 return@webSocket
             }
@@ -231,20 +297,24 @@ fun Application.relayModule(
                 frameLimiter.clear(memberId)
                 if (member != null) {
                     room.members.remove(member)
-                    if (room.members.isEmpty()) {
-                        rooms.remove(code, room)
-                    } else {
-                        broadcastPresence(room)
+                }
+                if (room.members.isEmpty()) {
+                    if (rooms.remove(code, room)) {
+                        activeRoomPermits.release()
                     }
+                } else if (member != null) {
+                    broadcastPresence(room)
                 }
             }
         }
     }
 }
 
-private fun ApplicationCall.clientBoundaryKey(): String {
-    val forwarded = request.headers["X-Forwarded-For"]?.substringBefore(",")?.trim()
-    return if (!forwarded.isNullOrBlank()) forwarded else request.origin.remoteAddress
+private fun ApplicationCall.clientBoundaryKey(proxyMatcher: TrustedProxyMatcher): String {
+    return proxyMatcher.resolveClientKey(
+        remoteAddress = request.origin.remoteAddress,
+        xForwardedFor = request.headers["X-Forwarded-For"],
+    )
 }
 
 private fun constantTimeEquals(expected: String, actual: String): Boolean {

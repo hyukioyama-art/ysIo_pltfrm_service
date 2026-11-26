@@ -17,7 +17,7 @@ Examples in this repo:
 - Relationship tests: `app/src/test/java/.../relationships/<relation-name>/...Test.kt` (includes `objecttypefunction` specs)
 - Access-control tests: `app/src/test/java/.../access/...Test.kt`
 - Exclusion engine tests: `app/src/test/java/.../exclusion/...Test.kt`
-- Relay integration & unit tests: `relay/src/test/kotlin/com/ysio/relay/RelayApplicationTest.kt` (Ktor `testApplication` with injectable clock) and `RelayAnomalyDetectorTest.kt` ($O(1)$ EWMA unit tests)
+- Relay integration & unit tests: `relay/src/test/kotlin/com/ysio/relay/RelayApplicationTest.kt` (Ktor `testApplication` with injectable clock), `RelayRateLimiterTest.kt` (`maxBuckets` eviction & IPv4/IPv6 CIDR proxy trust unit tests), and `RelayAnomalyDetectorTest.kt` ($O(1)$ EWMA unit tests)
 
 ## Naming
 - Prefer behavior naming:
@@ -39,8 +39,8 @@ Auto-exclusion:
 - Rebound policy behavior (if present)
 
 ## Running tests
-- Android unit tests: `./gradlew :app:testDebugUnitTest` (or `./gradlew.bat :app:testDebugUnitTest` on Windows)
-- Relay JVM tests (no Android SDK required): `./gradlew :relay:test --configure-on-demand` (requires JDK 21)
+- Android unit tests: `./gradlew :app:testDebugUnitTest` (or `./gradlew.bat :app:testDebugUnitTest` on Windows; requires Android SDK)
+- Relay JVM tests + SecretScan (no Android SDK required): `JAVA_HOME=/usr/lib/jvm/java-1.21.0-openjdk-amd64 ./gradlew --no-daemon secretScan :relay:test`
 
 ## Anti-patterns
 - Don’t write multi-behavior “mega tests” that cover multiple relationship types.

@@ -324,4 +324,186 @@ class RelayApplicationTest {
             assertTrue(reason.message.contains("anomalous traffic detected"))
         }
     }
+
+    @Test
+    fun untrustedXForwardedForCannotBypassRateLimit() = testApplication {
+        application {
+            relayModule(
+                rateLimitConfig = RelayRateLimitConfig(
+                    windowMs = 10_000L,
+                    maxRequestsPerWindow = 2,
+                ),
+                // Default securityConfig has trustedProxyCidrs = emptySet() (fail-closed)
+            )
+        }
+
+        val r1 = client.get("/health") {
+            header(HEADER_RELEVANT_HISTORY_PROP, "ok")
+            header("X-Forwarded-For", "203.0.113.1")
+        }
+        val r2 = client.get("/health") {
+            header(HEADER_RELEVANT_HISTORY_PROP, "ok")
+            header("X-Forwarded-For", "203.0.113.2")
+        }
+        val r3 = client.get("/health") {
+            header(HEADER_RELEVANT_HISTORY_PROP, "ok")
+            header("X-Forwarded-For", "203.0.113.3")
+        }
+
+        assertEquals(HttpStatusCode.OK, r1.status)
+        assertEquals(HttpStatusCode.OK, r2.status)
+        assertEquals(
+            HttpStatusCode.TooManyRequests,
+            r3.status,
+            "Rotating spoofed X-Forwarded-For from untrusted peer must not bypass rate limiting",
+        )
+    }
+
+    @Test
+    fun trustedCidrProxyHonorsXForwardedForPerClientBoundary() = testApplication {
+        application {
+            relayModule(
+                rateLimitConfig = RelayRateLimitConfig(
+                    windowMs = 10_000L,
+                    maxRequestsPerWindow = 1,
+                ),
+                securityConfig = RelaySecurityConfig(
+                    trustedProxyCidrs = setOf("127.0.0.0/8", "::1/128"),
+                ),
+            )
+        }
+
+        val clientAFirst = client.get("/health") {
+            header(HEADER_RELEVANT_HISTORY_PROP, "ok")
+            header("X-Forwarded-For", "198.51.100.10")
+        }
+        val clientASecond = client.get("/health") {
+            header(HEADER_RELEVANT_HISTORY_PROP, "ok")
+            header("X-Forwarded-For", "198.51.100.10")
+        }
+        val clientBFirst = client.get("/health") {
+            header(HEADER_RELEVANT_HISTORY_PROP, "ok")
+            header("X-Forwarded-For", "198.51.100.20")
+        }
+
+        assertEquals(HttpStatusCode.OK, clientAFirst.status)
+        assertEquals(HttpStatusCode.TooManyRequests, clientASecond.status)
+        assertEquals(
+            HttpStatusCode.OK,
+            clientBFirst.status,
+            "Distinct client IP forwarded by trusted proxy CIDR must receive an independent quota",
+        )
+    }
+
+    @Test
+    fun antiSquattingEnforcesMinSecretLengthRoomCreationGateAndMaxActiveRooms() = testApplication {
+        val gateCredential = listOf("relay", "create", "gate", "v1").joinToString("-")
+        val roomKeyA = listOf("party", "alpha", "key", "long").joinToString("-")
+        val roomKeyB = listOf("party", "bravo", "key", "long").joinToString("-")
+
+        application {
+            relayModule(
+                securityConfig = RelaySecurityConfig(
+                    minSecretLength = 12,
+                    maxActiveRooms = 1,
+                    roomCreationToken = gateCredential,
+                ),
+            )
+        }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+
+        // 1. Short secret rejected before room creation
+        wsClient.webSocket(
+            urlString = "/party/guarded-a",
+            request = {
+                header(HEADER_RELEVANT_HISTORY_PROP, "short")
+                header(HEADER_RELAY_CREATION_GATE, gateCredential)
+            },
+        ) {
+            val reason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+            assertTrue(reason.message.contains("party secret too short"))
+        }
+
+        // 2. Missing/wrong creation credential rejected on new room creation
+        wsClient.webSocket(
+            urlString = "/party/guarded-a",
+            request = {
+                header(HEADER_RELEVANT_HISTORY_PROP, roomKeyA)
+                header(HEADER_RELAY_CREATION_GATE, "wrong-gate")
+            },
+        ) {
+            val reason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+            assertTrue(reason.message.contains("unauthorized room creation"))
+        }
+
+        // 3. Valid creation credential creates guarded-a; joiner without creation header can join;
+        //    creating second concurrent room guarded-b hits maxActiveRooms=1 (TRY_AGAIN_LATER).
+        coroutineScope {
+            val roomOpen = CompletableDeferred<Unit>()
+            val releaseOwner = CompletableDeferred<Unit>()
+
+            val ownerJob = async {
+                wsClient.webSocket(
+                    urlString = "/party/guarded-a",
+                    request = {
+                        header(HEADER_RELEVANT_HISTORY_PROP, roomKeyA)
+                        header(HEADER_RELAY_CREATION_GATE, gateCredential)
+                    },
+                ) {
+                    send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "owner"))))
+                    withTimeout(5_000) { incoming.receive() } // welcome
+                    withTimeout(5_000) { incoming.receive() } // presence
+                    roomOpen.complete(Unit)
+                    releaseOwner.await()
+                }
+            }
+
+            roomOpen.await()
+
+            // Existing room join succeeds with valid room secret and NO X-Relay-Creation-Token
+            wsClient.webSocket(
+                urlString = "/party/guarded-a",
+                request = { header(HEADER_RELEVANT_HISTORY_PROP, roomKeyA) },
+            ) {
+                send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "joiner"))))
+                val welcome = withTimeout(5_000) { incoming.receive() as Frame.Text }
+                assertTrue(welcome.readText().contains("\"t\":\"welcome\""))
+            }
+
+            // Second active room exceeds maxActiveRooms=1
+            wsClient.webSocket(
+                urlString = "/party/guarded-b",
+                request = {
+                    header(HEADER_RELEVANT_HISTORY_PROP, roomKeyB)
+                    header(HEADER_RELAY_CREATION_GATE, gateCredential)
+                },
+            ) {
+                val reason = withTimeout(5_000) { closeReason.await() }
+                assertNotNull(reason)
+                assertEquals(CloseReason.Codes.TRY_AGAIN_LATER.code, reason.code)
+                assertTrue(reason.message.contains("max active rooms reached"))
+            }
+
+            releaseOwner.complete(Unit)
+            ownerJob.await()
+        }
+
+        // 4. After guarded-a empties, its active room slot is released so guarded-b can now open
+        wsClient.webSocket(
+            urlString = "/party/guarded-b",
+            request = {
+                header(HEADER_RELEVANT_HISTORY_PROP, roomKeyB)
+                header(HEADER_RELAY_CREATION_GATE, gateCredential)
+            },
+        ) {
+            send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "owner-b"))))
+            val welcome = withTimeout(5_000) { incoming.receive() as Frame.Text }
+            assertTrue(welcome.readText().contains("\"partyCode\":\"guarded-b\""))
+        }
+    }
 }
