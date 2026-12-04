@@ -45,3 +45,10 @@ app/dart_root/out_dart_repo/
 build/
 
 .settings/
+
+# IDE / Eclipse JDT & Gradle Buildship outputs
+/bin/
+/relay/bin/
+/app/bin/
+*.class
+
