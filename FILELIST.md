@@ -4,6 +4,7 @@ Gerado automaticamente via `scripts/update-filelist.sh` (determinístico).
 
 ## Files
 
+- `.editorconfig`
 - `.gitattributes`
 - `.github/dependabot.yml`
 - `.github/workflows/android-container-ci.yml`

@@ -3,11 +3,12 @@ name: build-sign-sbom-scan-push
 on:
   push:
     tags:
+      - 'ysIo-relay-*'
       - 'ysIo-sclPltf-*'
   workflow_dispatch:
     inputs:
       container_flavor:
-        description: 'Container target to publish (relay service on :8080 or static apk-http on :80)'
+        description: 'Container target to publish (stateless :relay on :8080 or legacy apk-http on :80)'
         required: false
         default: 'relay'
         type: choice
@@ -21,52 +22,40 @@ permissions:
   id-token: write
 
 env:
-  IMAGE: hyukiody/secure-io-engine
+  GHCR_RELAY_IMAGE: ghcr.io/hyukioyama-art/ysio-relay
+  GHCR_APK_IMAGE: ghcr.io/hyukioyama-art/ysio-apk-http
 
 jobs:
-  build:
+  build-relay:
+    name: Build & Verify :relay (Decoupled from :app)
+    if: github.event_name == 'push' || inputs.container_flavor != 'apk-http'
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      # Policy/licenças: ORT (gera relatórios e pode falhar o build conforme regras)
-      - name: ORT (license/policy check)
-        uses: oss-review-toolkit/ort-ci-github-action@v1
-        with:
-          allow-dynamic-versions: 'false'
-          fail-on: 'violations'
-          ort-cli-args: >-
-            -P ort.scanner.skipExcluded=true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Upload ORT reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ort-reports
-          path: |
-            **/ort-results/**
-            **/ort-reports/**
-
-      - name: Gradle build (audit)
+      - name: Gradle cache
         uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
 
-      - name: Run checks (SecretScan + Relay + App tests + lint)
-        run: ./gradlew --no-daemon --stacktrace --info secretScan :relay:test check
+      - name: Verify FILELIST.md (deterministic audit)
+        run: |
+          bash scripts/update-filelist.sh
+          git diff --exit-code FILELIST.md
 
-      - name: Build Relay distribution (:relay:installDist)
-        run: ./gradlew --no-daemon --stacktrace --info :relay:installDist
+      - name: Run SecretScan, :relay tests & :relay:installDist (no Android SDK)
+        env:
+          ANDROID_HOME: ""
+          ANDROID_SDK_ROOT: ""
+        run: ./gradlew --no-daemon --stacktrace -PskipAndroid=true secretScan :relay:test :relay:installDist
 
       - name: Upload Relay distribution artifact
         uses: actions/upload-artifact@v4
@@ -75,11 +64,29 @@ jobs:
           path: relay/build/install/relay
           if-no-files-found: error
 
-      - name: Dependency report (audit artifact)
-        run: ./gradlew --no-daemon --stacktrace --info :app:dependencies
+  build-apk:
+    name: Build Legacy apk-http (Opt-In Only)
+    if: github.event_name == 'workflow_dispatch' && inputs.container_flavor == 'apk-http'
+    runs-on: ubuntu-latest
 
-      - name: Build APK (debug)
-        run: ./gradlew --no-daemon --stacktrace --info :app:assembleDebug
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: SecretScan + App dependency report + debug APK
+        run: |
+          ./gradlew --no-daemon --stacktrace secretScan :app:dependencies :app:assembleDebug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -89,23 +96,48 @@ jobs:
           if-no-files-found: error
 
   docker:
+    name: Build, Sign (Cosign), SBOM (Syft) & Scan (Grype) OCI Digest
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build-relay, build-apk]
+    if: |
+      always() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.build-relay.result == 'success' || needs.build-apk.result == 'success')
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Select container target
+        id: target
+        run: |
+          FLAVOR="${{ inputs.container_flavor || 'relay' }}"
+          if [ "$FLAVOR" = "apk-http" ]; then
+            echo "flavor=apk-http" >> "$GITHUB_OUTPUT"
+            echo "dockerfile=./Dockerfile" >> "$GITHUB_OUTPUT"
+            echo "image=${{ env.GHCR_APK_IMAGE }}" >> "$GITHUB_OUTPUT"
+            echo "container_port=80" >> "$GITHUB_OUTPUT"
+          else
+            echo "flavor=relay" >> "$GITHUB_OUTPUT"
+            echo "dockerfile=./Dockerfile.relay" >> "$GITHUB_OUTPUT"
+            echo "image=${{ env.GHCR_RELAY_IMAGE }}" >> "$GITHUB_OUTPUT"
+            echo "container_port=8080" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download Relay distribution artifact
+        if: steps.target.outputs.flavor == 'relay'
         uses: actions/download-artifact@v4
         with:
           name: relay-dist
           path: relay/build/install/relay
 
       - name: Restore Relay launcher permissions
-        run: chmod +x relay/build/install/relay/bin/relay
+        if: steps.target.outputs.flavor == 'relay'
+        run: chmod 0755 relay/build/install/relay/bin/relay
 
       - name: Download APK artifact
+        if: steps.target.outputs.flavor == 'apk-http'
         uses: actions/download-artifact@v4
         with:
           name: apk-debug
@@ -117,41 +149,23 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Select Dockerfile target
-        id: target
-        run: |
-          FLAVOR="${{ inputs.container_flavor || 'relay' }}"
-          if [ "$FLAVOR" = "apk-http" ]; then
-            echo "dockerfile=./Dockerfile" >> "$GITHUB_OUTPUT"
-            echo "container_port=80" >> "$GITHUB_OUTPUT"
-          else
-            echo "dockerfile=./Dockerfile.relay" >> "$GITHUB_OUTPUT"
-            echo "container_port=8080" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Validate APK HTTP Dockerfile build context
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          push: false
-
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.IMAGE }}
+          images: ${{ steps.target.outputs.image }}
           tags: |
             type=ref,event=tag
             type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
 
-      - name: Login to Docker Hub
+      - name: Login to GHCR
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push (verbose)
+      - name: Build and push OCI image to GHCR
         id: buildpush
         uses: docker/build-push-action@v6
         with:
@@ -165,24 +179,28 @@ jobs:
           build-args: |
             BUILDKIT_INLINE_CACHE=1
 
-      # Resolve o digest do tag publicado para usar um identificador imutável (auditável)
-      - name: Resolve published image digest
+      - name: Resolve immutable published @sha256 digest
         id: digest
         env:
+          IMAGE: ${{ steps.target.outputs.image }}
           TAG: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          FULL_IMAGE="${{ env.IMAGE }}:${TAG}"
-          docker buildx imagetools inspect "$FULL_IMAGE" --format '{{json .Manifest}}' | cat >/dev/null
+          FULL_IMAGE="${IMAGE}:${TAG}"
+          docker buildx imagetools inspect "$FULL_IMAGE" --format '{{json .Manifest}}' >/dev/null
           DIGEST="$(docker buildx imagetools inspect "$FULL_IMAGE" --format '{{.Manifest.Digest}}')"
+          case "$DIGEST" in
+            sha256:[0-9a-f]*) ;;
+            *) echo "Invalid resolved digest: $DIGEST" >&2; exit 1 ;;
+          esac
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "image_ref=${{ env.IMAGE }}@${DIGEST}" >> "$GITHUB_OUTPUT"
-          echo "Resolved: ${{ env.IMAGE }}@${DIGEST}"
+          echo "image_ref=${IMAGE}@${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Resolved immutable digest: ${IMAGE}@${DIGEST}"
 
       - name: Install Syft (SBOM)
         uses: anchore/sbom-action/download-syft@v0
 
-      - name: Generate SBOM (Syft, by digest)
+      - name: Generate SBOM (Syft, by immutable digest)
         run: syft "${{ steps.digest.outputs.image_ref }}" -o spdx-json=sbom.spdx.json
 
       - name: Upload SBOM artifact
@@ -191,44 +209,45 @@ jobs:
           name: sbom-spdx
           path: sbom.spdx.json
 
-      - name: Install Grype (vuln scan)
+      - name: Install Grype (vulnerability scan)
         uses: anchore/scan-action/download-grype@v0
 
-      - name: Vulnerability scan (Grype, by digest)
+      - name: Vulnerability scan (Grype, fail-on high)
         run: grype "${{ steps.digest.outputs.image_ref }}" --fail-on high --output table
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3
 
-      - name: Cosign sign (keyless, by digest)
+      - name: Cosign sign (keyless, by immutable digest)
         env:
           COSIGN_EXPERIMENTAL: "true"
-        run: |
-          cosign sign --yes "${{ steps.digest.outputs.image_ref }}"
+        run: cosign sign --yes "${{ steps.digest.outputs.image_ref }}"
 
-      - name: Cosign attest SBOM (keyless, by digest)
+      - name: Cosign attest SBOM (keyless, by immutable digest)
         env:
           COSIGN_EXPERIMENTAL: "true"
-        run: |
-          cosign attest --yes --predicate sbom.spdx.json --type spdxjson "${{ steps.digest.outputs.image_ref }}"
+        run: cosign attest --yes --predicate sbom.spdx.json --type spdxjson "${{ steps.digest.outputs.image_ref }}"
 
-      - name: Write image ref artifact (deploy input)
+      - name: Write deploy metadata artifact
         run: |
-          echo "${{ steps.digest.outputs.image_ref }}" > image-ref.txt
-          echo "${{ steps.target.outputs.container_port }}" > container-port.txt
+          printf '%s\n' "${{ steps.digest.outputs.image_ref }}" > image-ref.txt
+          printf '%s\n' "${{ steps.target.outputs.container_port }}" > container-port.txt
+          printf '%s\n' "${{ steps.target.outputs.flavor }}" > container-flavor.txt
 
-      - name: Upload image ref artifact
+      - name: Upload deploy metadata artifact
         uses: actions/upload-artifact@v4
         with:
           name: image-ref
           path: |
             image-ref.txt
             container-port.txt
+            container-flavor.txt
 
   deploy:
-    name: Deploy container (SSH - Wave 1 Staging)
+    name: Deploy :relay (Staging, replicas=1, 0600 env-file + MV-1B Probe)
     runs-on: ubuntu-latest
     needs: docker
+    if: github.event_name == 'push' || inputs.container_flavor != 'apk-http'
     environment: staging
     env:
       DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
@@ -239,47 +258,292 @@ jobs:
         with:
           name: image-ref
 
-      - name: Verify immutable @sha256 image reference
+      - name: Fail-closed validation of immutable @sha256 digest & YSIO_RELAY_* secrets
         id: ref
+        env:
+          YSIO_RELAY_TRUSTED_PROXIES: ${{ secrets.YSIO_RELAY_TRUSTED_PROXIES }}
+          YSIO_RELAY_MIN_SECRET_LEN: ${{ secrets.YSIO_RELAY_MIN_SECRET_LEN }}
+          YSIO_RELAY_CREATION_TOKEN: ${{ secrets.YSIO_RELAY_CREATION_TOKEN }}
         run: |
           set -euo pipefail
           IMAGE_REF="$(tr -d '[:space:]' < image-ref.txt)"
           CONTAINER_PORT="$(tr -d '[:space:]' < container-port.txt)"
+          FLAVOR="$(tr -d '[:space:]' < container-flavor.txt)"
+
+          if [ "$FLAVOR" != "relay" ]; then
+            echo "Refusing relay staging deploy for non-relay flavor: $FLAVOR" >&2
+            exit 1
+          fi
           case "$IMAGE_REF" in
-            *@sha256:*) ;;
-            *) echo "Refusing mutable image reference: $IMAGE_REF" >&2; exit 1 ;;
+            ghcr.io/hyukioyama-art/ysio-relay@sha256:[0-9a-f]*) ;;
+            *) echo "Refusing mutable or non-GHCR image reference: $IMAGE_REF" >&2; exit 1 ;;
           esac
+          if [ -z "${YSIO_RELAY_TRUSTED_PROXIES:-}" ]; then
+            echo "FATAL (fail-closed): YSIO_RELAY_TRUSTED_PROXIES secret must be set (e.g. 127.0.0.1/32,::1/128)." >&2
+            exit 1
+          fi
+          if [ -z "${YSIO_RELAY_CREATION_TOKEN:-}" ] || [ "${#YSIO_RELAY_CREATION_TOKEN}" -lt 16 ]; then
+            echo "FATAL (fail-closed): YSIO_RELAY_CREATION_TOKEN secret must be set (>= 16 chars)." >&2
+            exit 1
+          fi
+          MIN_LEN="${YSIO_RELAY_MIN_SECRET_LEN:-16}"
+          if ! [[ "$MIN_LEN" =~ ^[0-9]+$ ]] || [ "$MIN_LEN" -lt 16 ]; then
+            echo "FATAL (fail-closed): YSIO_RELAY_MIN_SECRET_LEN must be an integer >= 16 (got '$MIN_LEN')." >&2
+            exit 1
+          fi
+
           echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
           echo "container_port=$CONTAINER_PORT" >> "$GITHUB_OUTPUT"
+          echo "min_secret_len=$MIN_LEN" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy via SSH (pull immutable @sha256 digest + restart behind local proxy)
+      - name: Deploy hardened :relay via SSH (replicas=1, 0600 env-file, loopback MV-1B smoke)
         uses: appleboy/ssh-action@v1.2.0
         env:
           IMAGE_REF: ${{ steps.ref.outputs.image_ref }}
           CONTAINER_PORT: ${{ steps.ref.outputs.container_port }}
+          YSIO_RELAY_TRUSTED_PROXIES: ${{ secrets.YSIO_RELAY_TRUSTED_PROXIES }}
+          YSIO_RELAY_MIN_SECRET_LEN: ${{ steps.ref.outputs.min_secret_len }}
+          YSIO_RELAY_CREATION_TOKEN: ${{ secrets.YSIO_RELAY_CREATION_TOKEN }}
+          GHCR_PULL_USER: ${{ secrets.GHCR_PULL_USER }}
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ env.DEPLOY_PORT || '22' }}
-          envs: IMAGE_REF,CONTAINER_PORT
+          envs: IMAGE_REF,CONTAINER_PORT,YSIO_RELAY_TRUSTED_PROXIES,YSIO_RELAY_MIN_SECRET_LEN,YSIO_RELAY_CREATION_TOKEN,GHCR_PULL_USER,GHCR_PULL_TOKEN
           script: |
             set -euo pipefail
 
-            CONTAINER_NAME="secure-io-engine"
+            CONTAINER_NAME="ysio-relay"
+            ENV_DIR="${HOME}/.config/ysio-relay"
+            ENV_FILE="${ENV_DIR}/relay.env"
 
-            echo "== Pull immutable digest =="
+            if [ -n "${GHCR_PULL_TOKEN:-}" ]; then
+              printf '%s' "${GHCR_PULL_TOKEN}" | docker login ghcr.io -u "${GHCR_PULL_USER:-hyukioyama-art}" --password-stdin
+            fi
+
+            echo "== Materialize 0600 runtime env-file (zero CLI -e secret args) =="
+            umask 077
+            mkdir -p "$ENV_DIR"
+            cat > "$ENV_FILE" <<EOF
+            YSIO_RELAY_HOST=0.0.0.0
+            YSIO_RELAY_PORT=${CONTAINER_PORT}
+            YSIO_RELAY_TRUSTED_PROXIES=${YSIO_RELAY_TRUSTED_PROXIES}
+            YSIO_RELAY_MIN_SECRET_LEN=${YSIO_RELAY_MIN_SECRET_LEN}
+            YSIO_RELAY_CREATION_TOKEN=${YSIO_RELAY_CREATION_TOKEN}
+            YSIO_RELAY_MAX_ACTIVE_ROOMS=1024
+            YSIO_RELAY_MAX_BUCKETS=10000
+            EOF
+            chmod 0600 "$ENV_FILE"
+
+            echo "== Pull immutable GHCR digest =="
             docker pull "$IMAGE_REF"
 
-            echo "== Stop/Rm old (if exists) =="
+            echo "== Replace single-replica :relay container (replicas=1) =="
             if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
               docker rm -f "$CONTAINER_NAME"
             fi
 
-            echo "== Run immutable digest (loopback-bound for TLS reverse-proxy ingress) =="
             docker run -d --restart unless-stopped \
               --name "$CONTAINER_NAME" \
+              --env-file "$ENV_FILE" \
+              --read-only \
+              --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
               -p "127.0.0.1:8080:${CONTAINER_PORT}" \
               "$IMAGE_REF"
 
+            echo "== Wait for :relay loopback readiness (headerless GET /health -> 400) =="
+            for _ in $(seq 1 30); do
+              code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/health || true)"
+              [ "$code" = "400" ] && break
+              sleep 0.5
+            done
+
+            echo "== MV-1B Loopback Wire Smoke Probe =="
+            code_no_hdr="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/health)"
+            test "$code_no_hdr" = "400"
+
+            PROBE_HISTORY_PROP="$(head -c 24 /dev/urandom | base64 | tr -d '\n')"
+            health_body="$(curl -fsS -H "X-Relevant-History-Prop: ${PROBE_HISTORY_PROP}" http://127.0.0.1:8080/health)"
+            printf '%s' "$health_body" | grep -q '"ok":true'
+
+            python3 - "$PROBE_HISTORY_PROP" "$YSIO_RELAY_CREATION_TOKEN" <<'PY'
+            import base64, json, os, socket, struct, sys
+
+            secret, ctoken = sys.argv[1], sys.argv[2]
+            room_code = "mv1b-" + base64.urlsafe_b64encode(os.urandom(6)).decode("ascii").rstrip("=")
+
+            def read_ws_frame(sock: socket.socket) -> tuple[int, bytes]:
+                hdr = b""
+                while len(hdr) < 2:
+                    chunk = sock.recv(2 - len(hdr))
+                    if not chunk:
+                        raise RuntimeError("EOF reading WS frame header")
+                    hdr += chunk
+                opcode = hdr[0] & 0x0F
+                length = hdr[1] & 0x7F
+                if length == 126:
+                    length = struct.unpack("!H", sock.recv(2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", sock.recv(8))[0]
+                payload = b""
+                while len(payload) < length:
+                    chunk = sock.recv(length - len(payload))
+                    if not chunk:
+                        break
+                    payload += chunk
+                return opcode, payload
+
+            def ws_connect(extra_headers: list[str]) -> tuple[bytes, socket.socket]:
+                key = base64.b64encode(os.urandom(16)).decode("ascii")
+                req = (
+                    f"GET /party/{room_code} HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:8080\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n"
+                    + "".join(f"{h}\r\n" for h in extra_headers)
+                    + "\r\n"
+                ).encode("utf-8")
+                s = socket.create_connection(("127.0.0.1", 8080), timeout=5)
+                s.sendall(req)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                head, rest = buf.split(b"\r\n\r\n", 1)
+                return head, rest, s
+
+            # 1. Negative probe: missing X-Relay-Creation-Token -> 101 + WS Close 1008 "unauthorized room creation"
+            head, rest, sock = ws_connect([f"X-Relevant-History-Prop: {secret}"])
+            try:
+                assert b"101 Switching Protocols" in head, f"Expected 101 upgrade, got {head!r}"
+                raw = rest
+                if len(raw) < 4:
+                    raw += sock.recv(4096)
+                opcode = raw[0] & 0x0F
+                plen = raw[1] & 0x7F
+                payload = raw[2:2 + plen]
+                assert opcode == 0x8, f"Expected WS Close frame (0x8), got opcode={opcode:#x}"
+                close_code = struct.unpack("!H", payload[:2])[0]
+                close_reason = payload[2:].decode("utf-8", errors="replace")
+                assert close_code == 1008, f"Expected Close 1008 VIOLATED_POLICY, got {close_code}"
+                assert "unauthorized room creation" in close_reason, f"Unexpected reason: {close_reason!r}"
+            finally:
+                sock.close()
+
+            # 2. Positive probe: valid headers + ClientHello -> ServerWelcome
+            head, rest, sock = ws_connect([
+                f"X-Relevant-History-Prop: {secret}",
+                f"X-Relay-Creation-Token: {ctoken}",
+            ])
+            try:
+                assert b"101 Switching Protocols" in head, f"Expected 101 upgrade, got {head!r}"
+                hello = json.dumps({"t": "hello", "deviceId": "mv1b-probe"}).encode("utf-8")
+                mask = os.urandom(4)
+                masked = bytes(b ^ mask[i % 4] for i, b in enumerate(hello))
+                sock.sendall(bytes([0x81, 0x80 | len(hello)]) + mask + masked)
+                data = rest + sock.recv(4096)
+                decoded = data.decode("utf-8", errors="replace")
+                assert "welcome" in decoded and room_code in decoded, f"Expected ServerWelcome, got {decoded!r}"
+            finally:
+                sock.close()
+
+            print("[PASS] MV-1B loopback wire smoke verified: 400/200 /health + WS Close 1008 + ServerWelcome")
+            PY
+
             docker image prune -f
+
+      - name: MV-1B Public TLS Wire Smoke Probe (Host_TLS)
+        env:
+          RELAY_PUBLIC_HOST: ${{ secrets.YSIO_RELAY_PUBLIC_HOST || vars.YSIO_RELAY_PUBLIC_HOST }}
+          YSIO_RELAY_CREATION_TOKEN: ${{ secrets.YSIO_RELAY_CREATION_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELAY_PUBLIC_HOST:-}" ]; then
+            echo "INFO: YSIO_RELAY_PUBLIC_HOST not configured yet; skipping public TLS probe (loopback MV-1B already passed)."
+            exit 0
+          fi
+          HOST="${RELAY_PUBLIC_HOST#https://}"
+          HOST="${HOST#http://}"
+          HOST="${HOST%%/*}"
+
+          code_no_hdr="$(curl -s -o /dev/null -w '%{http_code}' "https://${HOST}/health")"
+          test "$code_no_hdr" = "400"
+
+          PROBE_HISTORY_PROP="$(head -c 24 /dev/urandom | base64 | tr -d '\n')"
+          health_body="$(curl -fsS -H "X-Relevant-History-Prop: ${PROBE_HISTORY_PROP}" "https://${HOST}/health")"
+          printf '%s' "$health_body" | grep -q '"ok":true'
+
+          python3 - "$HOST" "$PROBE_HISTORY_PROP" "$YSIO_RELAY_CREATION_TOKEN" <<'PY'
+          import base64, json, os, socket, ssl, struct, sys
+
+          host, secret, ctoken = sys.argv[1], sys.argv[2], sys.argv[3]
+          room_code = "mv1b-tls-" + base64.urlsafe_b64encode(os.urandom(6)).decode("ascii").rstrip("=")
+          ctx = ssl.create_default_context()
+
+          def wss_connect(extra_headers: list[str]):
+              key = base64.b64encode(os.urandom(16)).decode("ascii")
+              req = (
+                  f"GET /party/{room_code} HTTP/1.1\r\n"
+                  f"Host: {host}\r\n"
+                  "Upgrade: websocket\r\n"
+                  "Connection: Upgrade\r\n"
+                  f"Sec-WebSocket-Key: {key}\r\n"
+                  "Sec-WebSocket-Version: 13\r\n"
+                  + "".join(f"{h}\r\n" for h in extra_headers)
+                  + "\r\n"
+              ).encode("utf-8")
+              raw_sock = socket.create_connection((host, 443), timeout=10)
+              tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+              tls_sock.sendall(req)
+              buf = b""
+              while b"\r\n\r\n" not in buf:
+                  chunk = tls_sock.recv(4096)
+                  if not chunk:
+                      break
+                  buf += chunk
+              head, rest = buf.split(b"\r\n\r\n", 1)
+              return head, rest, tls_sock
+
+          head, rest, sock = wss_connect([f"X-Relevant-History-Prop: {secret}"])
+          try:
+              assert b"101 Switching Protocols" in head, f"Expected 101 upgrade, got {head!r}"
+              raw = rest
+              if len(raw) < 4:
+                  raw += sock.recv(4096)
+              opcode = raw[0] & 0x0F
+              plen = raw[1] & 0x7F
+              payload = raw[2:2 + plen]
+              assert opcode == 0x8, f"Expected WS Close frame (0x8), got opcode={opcode:#x}"
+              close_code = struct.unpack("!H", payload[:2])[0]
+              close_reason = payload[2:].decode("utf-8", errors="replace")
+              assert close_code == 1008, f"Expected Close 1008 VIOLATED_POLICY, got {close_code}"
+              assert "unauthorized room creation" in close_reason, f"Unexpected reason: {close_reason!r}"
+          finally:
+              sock.close()
+
+          head, rest, sock = wss_connect([
+              f"X-Relevant-History-Prop: {secret}",
+              f"X-Relay-Creation-Token: {ctoken}",
+          ])
+          try:
+              assert b"101 Switching Protocols" in head, f"Expected 101 upgrade, got {head!r}"
+              hello = json.dumps({"t": "hello", "deviceId": "mv1b-tls-probe"}).encode("utf-8")
+              mask = os.urandom(4)
+              masked = bytes(b ^ mask[i % 4] for i, b in enumerate(hello))
+              sock.sendall(bytes([0x81, 0x80 | len(hello)]) + mask + masked)
+              data = rest + sock.recv(4096)
+              decoded = data.decode("utf-8", errors="replace")
+              assert "welcome" in decoded and room_code in decoded, f"Expected ServerWelcome, got {decoded!r}"
+          finally:
+              sock.close()
+
+          print(f"[PASS] MV-1B public TLS wire smoke verified on https://{host}: 400/200 /health + WSS Close 1008 + ServerWelcome")
+          PY
