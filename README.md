@@ -1,4 +1,4 @@
-# `ysIo-platform-service` ($\Omega_4$) — Stateless Ciphertext-Opaque Party Relay & Access-Graph Client
+# `ysIo-platform-service` — Stateless Ciphertext-Opaque Party Relay & Access-Graph Client
 
 Kotlin multi-project repository strictly decoupling a **production-hardened, stateless Ktor Netty WebSocket `:relay` server** from the client-side relationship/auto-exclusion Android application (`:app`, held in Alpha).
 

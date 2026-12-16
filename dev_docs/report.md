@@ -4,16 +4,16 @@
 - Relationship graph code was reorganized for clearer structure.
 - Tests enforce TDD across both `:app` (one test class per relationship instance) and `:relay` (Ktor `testApplication` integration + unit suites).
 - `chore/split-android` converged onto `main` (`v0.2.1` tagged; local `chore/split-android` and `chore/split-dart` retired).
-- **Wave 1 Rollout Qualification (`Sequence T1-B`):** `:relay` is hardened and decoupled for **staging / internal WebSocket-client verification first**. `:app` remains **Alpha** (`MockAuthService`, JNI placeholder, no production `/party/{code}` WebSocket/E2EE client yet) and is held for Wave 2+ maturation.
+- **Staging Rollout Qualification:** `:relay` is hardened and decoupled for **staging / internal WebSocket-client verification first**. `:app` remains **Alpha** (`MockAuthService`, JNI placeholder, no production `/party/{code}` WebSocket/E2EE client yet) and is held for subsequent client maturation.
 
 ---
 
 ## Changelog
 
-### Unreleased (post-v0.2.1) - 2026-11-26: Wave 1 (`Sequence T1-B`) `:relay` Proxy-Trust, Bounded Buckets, Anti-Squatting & Decoupled JRE-21 CI
+### Unreleased (post-v0.2.1) - 2026-11-26: `:relay` Proxy-Trust, Bounded Buckets, Anti-Squatting & Decoupled JRE-21 CI
 
 #### Added
-- **`RelaySecurity.kt` (`RelaySecurityConfig`, `TrustedProxyMatcher`)** — fail-closed IPv4/IPv6 exact-IP and CIDR bitmask matcher (`YSIO_RELAY_TRUSTED_PROXIES`, empty by default) gating `X-Forwarded-For` parsing (`R-07`), plus anti-squatting room creation controls (`minSecretLength`, `maxActiveRooms` semaphore cap, `maxPartyCodeLength`, and optional constant-time `X-Relay-Creation-Token` via `YSIO_RELAY_CREATION_TOKEN`).
+- **`RelaySecurity.kt` (`RelaySecurityConfig`, `TrustedProxyMatcher`)** — fail-closed IPv4/IPv6 exact-IP and CIDR bitmask matcher (`YSIO_RELAY_TRUSTED_PROXIES`, empty by default) gating `X-Forwarded-For` parsing, plus anti-squatting room creation controls (`minSecretLength`, `maxActiveRooms` semaphore cap, `maxPartyCodeLength`, and optional constant-time `X-Relay-Creation-Token` via `YSIO_RELAY_CREATION_TOKEN`).
 - **`Dockerfile.relay`** — non-root (`10001:10001`), `@sha256:`-pinned JRE-21 Alpine runtime image (`EXPOSE 8080`) packaging `:relay:installDist`.
 - **`RelayRateLimiterTest.kt` + expanded `RelayApplicationTest.kt`** — 6 new unit and Ktor `testApplication` integration tests (17 total `:relay` tests) covering `maxBuckets` eviction, expired-window sweeps, untrusted vs. trusted CIDR `X-Forwarded-For` handling, `X-Relay-Creation-Token`, `minSecretLength`, and `maxActiveRooms` slot release.
 
@@ -30,7 +30,7 @@
 ### Unreleased (post-v0.2.1) - 2026-11-24: `:relay` TDD Suite & Boundary Hardening
 
 #### Added
-- **`RelayAnomalyDetector.kt` + `dev_docs/adr/0001-relay-ewma-anomaly-detection.md`** — graduated $O(1)$ per-dimension `MultivariateEwmaEngine` from `sandbox/.../HeuristicEngine.ts` into `:relay` to detect room/payload flood spikes using strictly numeric transport metadata (zero ciphertext inspection).
+- **`RelayAnomalyDetector.kt` + `dev_docs/adr/0001-relay-ewma-anomaly-detection.md`** — added $O(1)$ per-dimension `MultivariateEwmaEngine` into `:relay` to detect room/payload flood spikes using strictly numeric transport metadata (zero ciphertext inspection).
 - **`RelayAnomalyDetectorTest.kt`** — 3 unit tests covering steady-state convergence, sudden spike detection, and baseline reset, plus live Ktor WebSocket flood-disconnect integration test in `RelayApplicationTest.kt` (11 total `:relay` tests).
 - **`RelayRateLimiter.kt`** — stateless, ciphertext-opaque `FixedWindowRateLimiter` and `RelayRateLimitConfig` enforcing HTTP (`429`), WebSocket handshake (`TRY_AGAIN_LATER`), and per-session frame (`VIOLATED_POLICY`) limits with injectable clock.
 - **`RelayApplicationTest.kt`** — 7 deterministic Ktor `testApplication` tests covering `X-Relevant-History-Prop` fail-closed checks, constant-time room secret rejection, `PartyRoom` isolation, opaque `RelayPayload` broadcast without sender self-echo, and HTTP/WS boundary rate limiting.
@@ -131,7 +131,7 @@
 | Component | Description |
 |-----------|-------------|
 | `Application.kt` | Ktor `relayModule` with stateless WebSocket relay, `PartyRoom` isolation, constant-time secret & creation-token checks, active-room semaphore cap, and typed `/health` |
-| `RelaySecurity.kt` | `RelaySecurityConfig` and zero-dependency IPv4/IPv6 CIDR `TrustedProxyMatcher` gating `X-Forwarded-For` (`R-07`) |
+| `RelaySecurity.kt` | `RelaySecurityConfig` and zero-dependency IPv4/IPv6 CIDR `TrustedProxyMatcher` gating `X-Forwarded-For` |
 | `Protocol.kt` | Serializable WebSocket envelopes (`ClientHello`, `ServerWelcome`, `PresenceUpdate`, `Heartbeat`, `RelayPayload`) and `HealthResponse` |
 | `RelayRateLimiter.kt` | Stateless, memory-bounded `FixedWindowRateLimiter` (`maxBuckets`) and `RelayRateLimitConfig` for HTTP, WS handshake, and WS frame boundaries |
 | `RelayAnomalyDetector.kt` | Graduated $O(1)$ `MultivariateEwmaEngine` and `RelayAnomalyConfig` for opaque transport anomaly detection (ADR-0001) |
@@ -154,8 +154,8 @@
 ## Build/verification
 - Verified: `:app:testDebugUnitTest` succeeded (2026-01-21; `:app` remains **Alpha**).
 - Verified: `:relay:test` + `secretScan` succeeded without Android SDK on JDK 21 — 17/17 tests passing (`RelayApplicationTest` 11 + `RelayRateLimiterTest` 3 + `RelayAnomalyDetectorTest` 3) (2026-11-26).
-- Rollout status: **Staging / internal WebSocket-client verification only** in Wave 1 until `:app` replaces `MockAuthService` and ships a verified E2EE `/party/{code}` client in Wave 2+.
+- Rollout status: **Staging / internal WebSocket-client verification only** until `:app` replaces `MockAuthService` and ships a verified E2EE `/party/{code}` client.
 
 ## Next engineering steps
 - Stage `Dockerfile.relay` behind TLS reverse proxy (`YSIO_RELAY_TRUSTED_PROXIES`, `YSIO_RELAY_CREATION_TOKEN`) for internal WebSocket-client verification.
-- Wave 2+ (`:app` maturation): purge stray template files, replace `MockAuthService` & JNI placeholder, implement Android WebSocket `/party/{code}` + E2EE client, and provision CI Android SDK tests.
+- Next-phase `:app` maturation: purge stray template files, replace `MockAuthService` & JNI placeholder, implement Android WebSocket `/party/{code}` + E2EE client, and provision CI Android SDK tests.

@@ -2,8 +2,7 @@
 
 **Date:** 2026-11-24  
 **Status:** Accepted  
-**Domain:** `Ω4` (`ysIo-platform-service`, `:relay` module)  
-**Source Prototype:** `sandbox/local_dev/local_dev_anti/passive_exhange_node_module/src/analysis/HeuristicEngine.ts`
+**Domain:** `ysIo-platform-service` (`:relay` module)
 
 ---
 
@@ -11,7 +10,7 @@
 The `:relay` WebSocket server is strictly stateless and ciphertext-opaque: it must never inspect encrypted `RelayPayload` contents or couple to `:app` relationship/exclusion logic (`RelationGraph`, `AutoExclusionEngine`). While fixed-window rate limiting (`FixedWindowRateLimiter`) caps hard request and frame ceilings, stealthy burst floods (e.g., sudden payload-size spikes or room-join surges below the hard cap) require lightweight statistical anomaly detection with bounded memory and $O(1)$ per-event latency.
 
 ## Decision
-Graduate `MultivariateHeuristicEngine` from `sandbox/.../HeuristicEngine.ts` into `:relay` as `com.ysio.relay.MultivariateEwmaEngine` (`RelayAnomalyDetector.kt`):
+Implement the multivariate EWMA anomaly engine in `:relay` as `com.ysio.relay.MultivariateEwmaEngine` (`RelayAnomalyDetector.kt`):
 
 1. **Algorithmic Invariant ($O(1)$ per metric, $O(d)$ per vector):**
    - For each numeric dimension $x_t$:
