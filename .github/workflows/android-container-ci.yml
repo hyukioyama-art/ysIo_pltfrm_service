@@ -32,7 +32,23 @@ jobs:
         env:
           ANDROID_HOME: ""
           ANDROID_SDK_ROOT: ""
-        run: ./gradlew --no-daemon -PskipAndroid=true secretScan :relay:test :relay:installDist
+        run: |
+          for attempt in 1 2 3; do
+            if output="$(./gradlew --no-daemon -PskipAndroid=true secretScan :relay:test :relay:installDist 2>&1)"; then
+              printf '%s\n' "$output"
+              exit 0
+            else
+              status=$?
+            fi
+
+            printf '%s\n' "$output"
+            if ! grep -Eq 'Received status code 429|Too Many Requests' <<< "$output" || [ "$attempt" -eq 3 ]; then
+              exit "$status"
+            fi
+
+            echo "Maven Central rate limit encountered; retrying in $((attempt * 15)) seconds."
+            sleep "$((attempt * 15))"
+          done
 
   build:
     name: Android APK + Full Unit Tests
