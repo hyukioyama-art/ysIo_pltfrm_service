@@ -9,7 +9,7 @@ COPY app/build/outputs/apk/debug/app-debug.apk ./MyApplication-debug.apk
 CMD ["sh", "-c", "ls -lah /artifact && tail -f /dev/null"]
 
 # Saída: servir o APK via HTTP
-FROM nginx:alpine@sha256:fed7e14be83cbd2661a75cdc5b872d936cf155d46c327084d30b8df19ae88d72 AS http
+FROM nginx:alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae AS http
 COPY app/build/outputs/apk/debug/app-debug.apk /usr/share/nginx/html/MyApplication-debug.apk
 RUN printf '%s\n' '<!doctype html><meta charset="utf-8"><h1>APK</h1><a href="/MyApplication-debug.apk">Download MyApplication-debug.apk</a>' > /usr/share/nginx/html/index.html
 EXPOSE 80
