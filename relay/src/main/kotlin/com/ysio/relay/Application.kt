@@ -58,9 +58,13 @@ fun main() {
     val maxActiveRooms = (System.getenv("YSIO_RELAY_MAX_ACTIVE_ROOMS")?.toIntOrNull() ?: 1_024).coerceAtLeast(1)
     val creationToken = System.getenv("YSIO_RELAY_CREATION_TOKEN")?.trim()?.takeIf { it.isNotEmpty() }
     val maxBuckets = (System.getenv("YSIO_RELAY_MAX_BUCKETS")?.toIntOrNull() ?: 10_000).coerceAtLeast(1)
+    val ewmaMinStddev = (System.getenv("YSIO_RELAY_EWMA_MIN_STDDEV")?.toDoubleOrNull() ?: 4_096.0).coerceAtLeast(1.0)
 
     val rateLimitConfig = RelayRateLimitConfig(
         maxBuckets = maxBuckets,
+    )
+    val anomalyConfig = RelayAnomalyConfig(
+        minStddev = ewmaMinStddev,
     )
     val securityConfig = RelaySecurityConfig(
         trustedProxyCidrs = trustedProxies,
@@ -72,6 +76,7 @@ fun main() {
     embeddedServer(Netty, port = port, host = host) {
         relayModule(
             rateLimitConfig = rateLimitConfig,
+            anomalyConfig = anomalyConfig,
             securityConfig = securityConfig,
         )
     }.start(wait = true)
@@ -254,19 +259,6 @@ fun Application.relayModule(
                         break
                     }
 
-                    if (anomalyConfig.enabled) {
-                        val eval = room.anomalyEngine.processVector(
-                            mapOf(
-                                "frameBytes" to frame.data.size.toDouble(),
-                                "roomMembers" to room.members.size.toDouble(),
-                            )
-                        )
-                        if (eval.isAnomalous) {
-                            close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "anomalous traffic detected"))
-                            break
-                        }
-                    }
-
                     member.lastSeenMs = clock()
                     if (frame !is Frame.Text) continue
 
@@ -281,6 +273,19 @@ fun Application.relayModule(
                         }
 
                         "relay" -> {
+                            if (anomalyConfig.enabled) {
+                                val eval = room.anomalyEngine.processVector(
+                                    mapOf(
+                                        "frameBytes" to frame.data.size.toDouble(),
+                                        "roomMembers" to room.members.size.toDouble(),
+                                    )
+                                )
+                                if (eval.isAnomalous) {
+                                    close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "anomalous traffic detected"))
+                                    break
+                                }
+                            }
+
                             val payload = runCatching {
                                 relayJson.decodeFromString(RelayPayload.serializer(), rawText)
                             }.getOrNull() ?: continue

@@ -309,15 +309,107 @@ class RelayApplicationTest {
             withTimeout(5_000) { incoming.receive() } // welcome
             withTimeout(5_000) { incoming.receive() } // presence
 
-            // Establish steady baseline with 6 small heartbeat frames
+            // Establish steady baseline with 6 small opaque relay frames
             repeat(6) { idx ->
-                send(Frame.Text(relayJson.encodeToString(Heartbeat.serializer(), Heartbeat(atMs = idx.toLong()))))
-                withTimeout(5_000) { incoming.receive() }
+                send(Frame.Text(relayJson.encodeToString(RelayPayload.serializer(), RelayPayload(payload = "small-$idx"))))
             }
 
             // Send sudden large opaque ciphertext spike -> EWMA disconnects without inspecting contents
             val oversizedOpaque = "X".repeat(8_192)
             send(Frame.Text(relayJson.encodeToString(RelayPayload.serializer(), RelayPayload(payload = oversizedOpaque))))
+            val reason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+            assertTrue(reason.message.contains("anomalous traffic detected"))
+        }
+    }
+
+    @Test
+    fun heartbeatsDoNotPoisonRelayEwmaBaselineForSyncPayloads() = testApplication {
+        application {
+            relayModule(
+                rateLimitConfig = RelayRateLimitConfig(
+                    maxRequestsPerWindow = 50,
+                    maxFramesPerWindow = 100,
+                ),
+                anomalyConfig = RelayAnomalyConfig(
+                    enabled = true,
+                    alpha = 0.05,
+                    k = 3.0,
+                    minSamples = 10,
+                    minStddev = 1.0,
+                ),
+            )
+        }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+        wsClient.webSocket(
+            urlString = "/party/hb-exempt-room",
+            request = { header(HEADER_RELEVANT_HISTORY_PROP, "hb-exempt-secret") },
+        ) {
+            send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-hb"))))
+            withTimeout(5_000) { incoming.receive() } // welcome
+            withTimeout(5_000) { incoming.receive() } // presence
+
+            // Send 20 tiny heartbeats (would previously drive stddev -> 0 and disconnect on next relay frame)
+            repeat(20) { idx ->
+                send(Frame.Text(relayJson.encodeToString(Heartbeat.serializer(), Heartbeat(atMs = idx.toLong()))))
+                val reply = withTimeout(5_000) { incoming.receive() as Frame.Text }
+                assertTrue(reply.readText().contains("\"t\":\"heartbeat\""))
+            }
+
+            // First legitimate 16 KiB sync payload must pass without spurious Close 1008
+            val syncPayload = "S".repeat(16_384)
+            send(Frame.Text(relayJson.encodeToString(RelayPayload.serializer(), RelayPayload(payload = syncPayload))))
+            send(Frame.Text(relayJson.encodeToString(Heartbeat.serializer(), Heartbeat(atMs = 999L))))
+            val postSyncReply = withTimeout(5_000) { incoming.receive() as Frame.Text }
+            assertTrue(postSyncReply.readText().contains("\"t\":\"heartbeat\""))
+        }
+    }
+
+    @Test
+    fun bimodalSmallAckAndSyncPayloadHonorsConfiguredMinStddev() = testApplication {
+        application {
+            relayModule(
+                rateLimitConfig = RelayRateLimitConfig(
+                    maxRequestsPerWindow = 50,
+                    maxFramesPerWindow = 100,
+                ),
+                anomalyConfig = RelayAnomalyConfig(
+                    enabled = true,
+                    alpha = 0.05,
+                    k = 3.0,
+                    minSamples = 10,
+                    minStddev = 4_096.0,
+                ),
+            )
+        }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+        wsClient.webSocket(
+            urlString = "/party/bimodal-room",
+            request = { header(HEADER_RELEVANT_HISTORY_PROP, "bimodal-secret") },
+        ) {
+            send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-bi"))))
+            withTimeout(5_000) { incoming.receive() } // welcome
+            withTimeout(5_000) { incoming.receive() } // presence
+
+            // 12 uniform ~100 B ACK relay frames
+            val ack = "A".repeat(80)
+            repeat(12) {
+                send(Frame.Text(relayJson.encodeToString(RelayPayload.serializer(), RelayPayload(payload = ack))))
+            }
+
+            // Legitimate 10 KiB sync chunk stays within k * 4096 = 12,288 B deviation floor
+            val syncChunk = "C".repeat(10_240)
+            send(Frame.Text(relayJson.encodeToString(RelayPayload.serializer(), RelayPayload(payload = syncChunk))))
+            send(Frame.Text(relayJson.encodeToString(Heartbeat.serializer(), Heartbeat(atMs = 1L))))
+            val okReply = withTimeout(5_000) { incoming.receive() as Frame.Text }
+            assertTrue(okReply.readText().contains("\"t\":\"heartbeat\""))
+
+            // Extreme 48 KiB spike still trips anomaly detector and closes with 1008
+            val hugeSpike = "Z".repeat(49_152)
+            send(Frame.Text(relayJson.encodeToString(RelayPayload.serializer(), RelayPayload(payload = hugeSpike))))
             val reason = withTimeout(5_000) { closeReason.await() }
             assertNotNull(reason)
             assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
