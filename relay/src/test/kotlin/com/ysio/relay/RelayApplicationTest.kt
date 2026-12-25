@@ -598,4 +598,121 @@ class RelayApplicationTest {
             assertTrue(welcome.readText().contains("\"partyCode\":\"guarded-b\""))
         }
     }
+
+    @Test
+    fun strictInboundRejectsOversizedHeartbeatOversizedRelayUnknownKeysAndServerDiscriminators() = testApplication {
+        application {
+            relayModule(
+                rateLimitConfig = RelayRateLimitConfig(
+                    maxHeartbeatBytes = 256,
+                    maxRelayWireBytes = 12_288L,
+                ),
+                buildSha = "b042066",
+            )
+        }
+
+        // Verify /health exposes buildSha + nested provenance & telemetry without null error
+        val health = client.get("/health") {
+            header(HEADER_RELEVANT_HISTORY_PROP, "health-secret-1234")
+        }
+        assertEquals(HttpStatusCode.OK, health.status)
+        val healthBody = health.bodyAsText()
+        assertTrue(healthBody.contains("\"buildSha\":\"b042066\""))
+        assertTrue(healthBody.contains("\"provenance\""))
+        assertTrue(healthBody.contains("\"telemetry\""))
+
+        val wsClient = createClient { install(ClientWebSockets) }
+
+        // 1. Oversized heartbeat (> 256 B) fails closed with VIOLATED_POLICY
+        wsClient.webSocket(
+            urlString = "/party/hb-cap-room",
+            request = { header(HEADER_RELEVANT_HISTORY_PROP, "hb-cap-secret-1234") },
+        ) {
+            send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-1"))))
+            withTimeout(5_000) { incoming.receive() }
+            withTimeout(5_000) { incoming.receive() }
+
+            val paddedHb = "{\"t\":\"heartbeat\",\"atMs\":1" + " ".repeat(260) + "}"
+            send(Frame.Text(paddedHb))
+            val reason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+            assertTrue(reason.message.contains("heartbeat frame too large"))
+        }
+
+        // 2. Oversized relay frame (> 12,288 B wire) fails closed before EWMA
+        wsClient.webSocket(
+            urlString = "/party/wire-cap-room",
+            request = { header(HEADER_RELEVANT_HISTORY_PROP, "wire-cap-secret-1234") },
+        ) {
+            send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-2"))))
+            withTimeout(5_000) { incoming.receive() }
+            withTimeout(5_000) { incoming.receive() }
+
+            val tooLarge = RelayPayload(payload = "R".repeat(12_300))
+            send(Frame.Text(relayJson.encodeToString(RelayPayload.serializer(), tooLarge)))
+            val reason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+            assertTrue(reason.message.contains("relay frame too large"))
+        }
+
+        // 3. Unknown JSON key rejected fail-closed (ignoreUnknownKeys = false)
+        wsClient.webSocket(
+            urlString = "/party/strict-key-room",
+            request = { header(HEADER_RELEVANT_HISTORY_PROP, "strict-key-secret-1234") },
+        ) {
+            send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-3"))))
+            withTimeout(5_000) { incoming.receive() }
+            withTimeout(5_000) { incoming.receive() }
+
+            send(Frame.Text("{\"t\":\"heartbeat\",\"atMs\":1,\"evil\":true}"))
+            val reason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+            assertTrue(reason.message.contains("invalid inbound frame schema"))
+        }
+
+        // 4. Server-only discriminator ("welcome") rejected fail-closed
+        wsClient.webSocket(
+            urlString = "/party/server-disc-room",
+            request = { header(HEADER_RELEVANT_HISTORY_PROP, "server-disc-secret-1234") },
+        ) {
+            send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-4"))))
+            withTimeout(5_000) { incoming.receive() }
+            withTimeout(5_000) { incoming.receive() }
+
+            send(Frame.Text("{\"t\":\"welcome\",\"partyCode\":\"x\",\"memberId\":\"m\",\"serverTimeMs\":1}"))
+            val reason = withTimeout(5_000) { closeReason.await() }
+            assertNotNull(reason)
+            assertEquals(CloseReason.Codes.VIOLATED_POLICY.code, reason.code)
+        }
+    }
+
+    @Test
+    fun roomChurnEvictionReleasesPermitsAndPreventsLeakage() = testApplication {
+        application {
+            relayModule(
+                securityConfig = RelaySecurityConfig(
+                    minSecretLength = 12,
+                    maxActiveRooms = 2,
+                ),
+            )
+        }
+
+        val wsClient = createClient { install(ClientWebSockets) }
+        repeat(6) { idx ->
+            wsClient.webSocket(
+                urlString = "/party/churn-$idx",
+                request = { header(HEADER_RELEVANT_HISTORY_PROP, "churn-secret-$idx-long") },
+            ) {
+                send(Frame.Text(relayJson.encodeToString(ClientHello.serializer(), ClientHello(deviceId = "dev-$idx"))))
+                val welcome = withTimeout(5_000) { incoming.receive() as Frame.Text }
+                assertTrue(welcome.readText().contains("\"partyCode\":\"churn-$idx\""))
+            }
+        }
+        val health = client.get("/health") { header(HEADER_RELEVANT_HISTORY_PROP, "ok-secret-1234") }
+        assertEquals(HttpStatusCode.OK, health.status)
+        assertTrue(health.bodyAsText().contains("\"activeRooms\":0"))
+    }
 }

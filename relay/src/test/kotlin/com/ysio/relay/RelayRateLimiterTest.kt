@@ -114,4 +114,45 @@ class RelayRateLimiterTest {
             TrustedProxyMatcher(setOf("10.0.0.0/99"))
         }
     }
+
+    @Test
+    fun xffFailClosedOnMalformedHopAllTrustedChainAndCanonicalIpv6Buckets() {
+        val matcher = TrustedProxyMatcher(setOf("172.28.10.2/32", "10.0.0.0/8"))
+
+        // Malformed rightmost hop fails closed to remoteAddress (never skips to spoofed left hop)
+        assertEquals(
+            "172.28.10.2",
+            matcher.resolveClientKey("172.28.10.2", "198.51.100.1, forged-garbage"),
+        )
+
+        // All-trusted hop chain fails closed to immediate proxy remoteAddress
+        assertEquals(
+            "172.28.10.2",
+            matcher.resolveClientKey("172.28.10.2", "10.0.0.5, 172.28.10.2"),
+        )
+
+        // IPv4-mapped IPv6 variants (::ffff:a.b.c.d and 0:0:0:0:0:ffff:a.b.c.d) unify to canonical IPv4
+        assertEquals(
+            "198.51.100.55",
+            matcher.resolveClientKey("::ffff:172.28.10.2", "::ffff:198.51.100.55"),
+        )
+        assertEquals(
+            "198.51.100.55",
+            matcher.resolveClientKey("0:0:0:0:0:ffff:172.28.10.2", "0:0:0:0:0:ffff:198.51.100.55"),
+        )
+
+        // Equivalent IPv6 spellings resolve to identical rate-limit bucket key (no bucket splitting)
+        val keyA = matcher.resolveClientKey("172.28.10.2", "2001:0db8::1")
+        val keyB = matcher.resolveClientKey("172.28.10.2", "2001:DB8:0:0::1")
+        assertEquals(keyA, keyB)
+
+        val limiter = FixedWindowRateLimiter(windowMs = 10_000L, maxEvents = 1)
+        assertTrue(limiter.tryAcquire(keyA))
+        assertFalse(limiter.tryAcquire(keyB), "Alternate IPv6 spelling must share one rate-limit bucket")
+
+        // Request-ID sanitization rejects log-injection payloads
+        assertEquals("req-123.abc_45", sanitizeRequestId("  req-123.abc_45  "))
+        assertEquals(null, sanitizeRequestId("bad\nnewline"))
+        assertEquals(null, sanitizeRequestId("a".repeat(65)))
+    }
 }

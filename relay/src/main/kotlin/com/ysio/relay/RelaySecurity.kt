@@ -3,6 +3,12 @@ package com.ysio.relay
 import java.net.InetAddress
 
 internal const val HEADER_RELAY_CREATION_GATE = "X-Relay-Creation-Token"
+private val REQUEST_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
+
+fun sanitizeRequestId(raw: String?): String? {
+    val trimmed = raw?.trim() ?: return null
+    return if (REQUEST_ID_REGEX.matches(trimmed)) trimmed else null
+}
 
 /**
  * Security boundary configuration for stateless `:relay` operation.
@@ -75,36 +81,46 @@ class TrustedProxyMatcher(cidrs: Set<String>) {
     /**
      * Resolves the rate-limiting boundary key for an incoming call:
      * - When [remoteAddress] is NOT in [blocks] (including default empty config), ignores
-     *   [xForwardedFor] completely and returns [remoteAddress].
-     * - When [remoteAddress] IS a trusted proxy and [xForwardedFor] is present, walks hops
-     *   right-to-left and returns the first valid non-trusted client IP literal (preventing
-     *   client-prepended `X-Forwarded-For` spoofing behind a trusted reverse proxy).
+     *   [xForwardedFor] completely and returns canonicalized [remoteAddress].
+     * - When [remoteAddress] IS a trusted proxy and [xForwardedFor] is present, walks the
+     *   raw comma-split hops strictly right-to-left: any malformed hop OR an all-trusted chain
+     *   fails closed to canonicalized [remoteAddress] (preventing forged-hop and IPv6-spelling
+     *   bucket-splitting bypasses).
      */
     fun resolveClientKey(remoteAddress: String, xForwardedFor: String?): String {
-        val fallback = remoteAddress.trim()
+        val fallback = canonicalizeIpLiteral(remoteAddress) ?: normalizeIpToken(remoteAddress)
         if (!isTrusted(fallback) || xForwardedFor.isNullOrBlank()) {
             return fallback
         }
 
-        val validHops = xForwardedFor
-            .split(",")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && parseIpLiteralBytes(it) != null }
-
-        if (validHops.isEmpty()) {
-            return fallback
-        }
-
-        for (i in validHops.indices.reversed()) {
-            val hop = validHops[i]
-            if (!isTrusted(hop)) {
-                return normalizeIpToken(hop)
+        val rawHops = xForwardedFor.split(',')
+        for (i in rawHops.lastIndex downTo 0) {
+            val candidate = canonicalizeIpLiteral(rawHops[i]) ?: return fallback
+            if (!isTrusted(candidate)) {
+                return candidate
             }
         }
-        return normalizeIpToken(validHops.first())
+        return fallback
     }
 
     companion object {
+        internal fun canonicalizeIpLiteral(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val cleaned = normalizeIpToken(trimmed).substringBefore('%')
+            val bytes = parseIpLiteralBytes(cleaned) ?: return null
+            val canonicalBytes = if (
+                bytes.size == 16 &&
+                (0..9).all { bytes[it] == 0.toByte() } &&
+                bytes[10] == 0xFF.toByte() &&
+                bytes[11] == 0xFF.toByte()
+            ) {
+                bytes.copyOfRange(12, 16)
+            } else {
+                bytes
+            }
+            return InetAddress.getByAddress(canonicalBytes).hostAddress.lowercase()
+        }
         private fun parseCidr(spec: String): CidrBlock {
             val slashIdx = spec.indexOf('/')
             val ipPart = if (slashIdx >= 0) spec.substring(0, slashIdx).trim() else spec.trim()

@@ -6,6 +6,9 @@
 
 FROM eclipse-temurin:21-jre-alpine@sha256:ac05c3c42b7c2f1a52c9bd52f01041fa1958231b15ebeae7420429cbc5baf474 AS runtime
 
+ARG GIT_SHA=unknown
+LABEL org.opencontainers.image.revision="${GIT_SHA}"
+
 RUN addgroup -S -g 10001 ysio && adduser -S -u 10001 -G ysio -H -s /sbin/nologin ysio
 
 WORKDIR /opt/ysio-relay
@@ -15,7 +18,8 @@ RUN chmod 0755 /opt/ysio-relay/bin/relay
 USER 10001:10001
 
 ENV YSIO_RELAY_HOST=0.0.0.0 \
-    YSIO_RELAY_PORT=8080
+    YSIO_RELAY_PORT=8080 \
+    YSIO_RELAY_BUILD_SHA="${GIT_SHA}"
 
 EXPOSE 8080
 

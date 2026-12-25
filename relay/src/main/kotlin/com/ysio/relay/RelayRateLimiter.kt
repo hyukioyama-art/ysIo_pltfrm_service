@@ -10,6 +10,8 @@ data class RelayRateLimitConfig(
     val maxFramesPerWindow: Int = 120,
     val maxFrameBytes: Long = 64 * 1024L,
     val maxBuckets: Int = 10_000,
+    val maxHeartbeatBytes: Int = 256,
+    val maxRelayWireBytes: Long = maxFrameBytes,
 ) {
     init {
         require(windowMs > 0) { "windowMs must be > 0" }
@@ -17,6 +19,8 @@ data class RelayRateLimitConfig(
         require(maxFramesPerWindow > 0) { "maxFramesPerWindow must be > 0" }
         require(maxFrameBytes > 0) { "maxFrameBytes must be > 0" }
         require(maxBuckets > 0) { "maxBuckets must be > 0" }
+        require(maxHeartbeatBytes > 0) { "maxHeartbeatBytes must be > 0" }
+        require(maxRelayWireBytes > 0) { "maxRelayWireBytes must be > 0" }
     }
 }
 

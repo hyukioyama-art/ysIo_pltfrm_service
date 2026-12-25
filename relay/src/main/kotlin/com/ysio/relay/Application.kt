@@ -11,10 +11,8 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.websocket.*
 import io.ktor.websocket.*
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Duration
@@ -25,9 +23,12 @@ import java.util.concurrent.Semaphore
 
 internal const val HEADER_RELEVANT_HISTORY_PROP = "X-Relevant-History-Prop"
 
+@OptIn(ExperimentalSerializationApi::class)
 internal val relayJson = Json {
+    classDiscriminator = "t"
     ignoreUnknownKeys = true
     encodeDefaults = true
+    explicitNulls = false
 }
 
 private data class Member(
@@ -58,10 +59,15 @@ fun main() {
     val maxActiveRooms = (System.getenv("YSIO_RELAY_MAX_ACTIVE_ROOMS")?.toIntOrNull() ?: 1_024).coerceAtLeast(1)
     val creationToken = System.getenv("YSIO_RELAY_CREATION_TOKEN")?.trim()?.takeIf { it.isNotEmpty() }
     val maxBuckets = (System.getenv("YSIO_RELAY_MAX_BUCKETS")?.toIntOrNull() ?: 10_000).coerceAtLeast(1)
+    val maxHeartbeatBytes = (System.getenv("YSIO_RELAY_MAX_HEARTBEAT_BYTES")?.toIntOrNull() ?: 256).coerceAtLeast(32)
+    val maxRelayWireBytes = (System.getenv("YSIO_RELAY_MAX_RELAY_WIRE_BYTES")?.toLongOrNull() ?: 12_288L).coerceAtLeast(256L)
     val ewmaMinStddev = (System.getenv("YSIO_RELAY_EWMA_MIN_STDDEV")?.toDoubleOrNull() ?: 4_096.0).coerceAtLeast(1.0)
+    val buildSha = System.getenv("YSIO_RELAY_BUILD_SHA")?.trim()?.takeIf { it.isNotEmpty() } ?: "unknown"
 
     val rateLimitConfig = RelayRateLimitConfig(
         maxBuckets = maxBuckets,
+        maxHeartbeatBytes = maxHeartbeatBytes,
+        maxRelayWireBytes = maxRelayWireBytes,
     )
     val anomalyConfig = RelayAnomalyConfig(
         minStddev = ewmaMinStddev,
@@ -78,6 +84,7 @@ fun main() {
             rateLimitConfig = rateLimitConfig,
             anomalyConfig = anomalyConfig,
             securityConfig = securityConfig,
+            buildSha = buildSha,
         )
     }.start(wait = true)
 }
@@ -86,13 +93,14 @@ fun main() {
  * Stateless, ciphertext-opaque Ktor relay module.
  * Enforces fail-closed `X-Relevant-History-Prop` verification, trusted-proxy CIDR gating on
  * `X-Forwarded-For`, anti-squatting [PartyRoom] creation bounds, bounded rate-limit buckets,
- * and O(1) EWMA anomaly detection.
+ * strict [WsInboundFrame] decoding, bounded heartbeat/relay frame sizes, and O(1) EWMA anomaly detection.
  */
 fun Application.relayModule(
     rateLimitConfig: RelayRateLimitConfig = RelayRateLimitConfig(),
     anomalyConfig: RelayAnomalyConfig = RelayAnomalyConfig(),
     securityConfig: RelaySecurityConfig = RelaySecurityConfig(),
     clock: () -> Long = System::currentTimeMillis,
+    buildSha: String = "unknown",
 ) {
     val rooms = ConcurrentHashMap<String, PartyRoom>()
     val activeRoomPermits = Semaphore(securityConfig.maxActiveRooms)
@@ -124,7 +132,18 @@ fun Application.relayModule(
     routing {
         get("/health") {
             val clientKey = call.clientBoundaryKey(proxyMatcher)
+            val requestId = sanitizeRequestId(call.request.headers["X-Request-Id"])
             if (!requestLimiter.tryAcquire("http:$clientKey")) {
+                emitPolicyAudit(
+                    application = application,
+                    eventType = "http_rate_limited",
+                    timestampMs = clock(),
+                    requestId = requestId,
+                    clientKey = clientKey,
+                    clientFp = call.request.headers["X-Verified-Client-FP"],
+                    closeCode = HttpStatusCode.TooManyRequests.value,
+                    reason = "rate limit exceeded",
+                )
                 call.respond(
                     HttpStatusCode.TooManyRequests,
                     HealthResponse(ok = false, error = "rate limit exceeded")
@@ -141,17 +160,27 @@ fun Application.relayModule(
                 return@get
             }
 
+            val activeSessions = rooms.values.sumOf { it.members.size }
             call.respond(
                 HealthResponse(
                     ok = true,
                     service = "ysio-relay",
                     timeMs = clock(),
+                    buildSha = buildSha,
+                    provenance = BuildProvenance(buildSha = buildSha),
+                    telemetry = RelayRuntimeGauges(
+                        activeRooms = rooms.size,
+                        activeSessions = activeSessions,
+                        rateLimiterBuckets = requestLimiter.bucketCount(),
+                    ),
                 )
             )
         }
 
         webSocket("/party/{code}") {
             val clientKey = call.clientBoundaryKey(proxyMatcher)
+            val requestId = sanitizeRequestId(call.request.headers["X-Request-Id"])
+            val clientFp = call.request.headers["X-Verified-Client-FP"]
             if (!requestLimiter.tryAcquire("ws:$clientKey")) {
                 close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "rate limit exceeded"))
                 return@webSocket
@@ -228,8 +257,8 @@ fun Application.relayModule(
             var member: Member? = null
 
             try {
-                // Expect an initial hello, but don't hard-fail if client sends non-hello or closes.
-                val hello = receiveDeserializedOrNull<ClientHello>()
+                // Expect an initial hello, but don't hard-fail if client closes immediately.
+                val hello = receiveInboundHelloOrNull()
                 val deviceId = hello?.deviceId ?: (call.request.headers["X-Device-Id"] ?: memberId)
                 val displayName = hello?.displayName
 
@@ -243,8 +272,8 @@ fun Application.relayModule(
 
                 room.members.add(member)
 
-                sendSerialized(
-                    ServerWelcome(
+                sendOutbound(
+                    WsOutboundFrame.ServerWelcome(
                         partyCode = code,
                         memberId = memberId,
                         serverTimeMs = clock(),
@@ -255,6 +284,17 @@ fun Application.relayModule(
 
                 for (frame in incoming) {
                     if (!frameLimiter.tryAcquire(memberId)) {
+                        emitPolicyAudit(
+                            application = application,
+                            eventType = "ws_rate_limited",
+                            timestampMs = clock(),
+                            requestId = requestId,
+                            clientKey = clientKey,
+                            clientFp = clientFp,
+                            closeCode = CloseReason.Codes.VIOLATED_POLICY.code.toInt(),
+                            reason = "rate limit exceeded",
+                            frameBytes = frame.data.size,
+                        )
                         close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "rate limit exceeded"))
                         break
                     }
@@ -262,39 +302,99 @@ fun Application.relayModule(
                     member.lastSeenMs = clock()
                     if (frame !is Frame.Text) continue
 
+                    val frameBytes = frame.data.size
                     val rawText = frame.readText()
-                    val jsonElement = runCatching { relayJson.parseToJsonElement(rawText) }.getOrNull()
-                        ?: continue
-                    val t = jsonElement.jsonObject["t"]?.jsonPrimitive?.contentOrNull
+                    val inbound = runCatching {
+                        strictInboundRelayJson.decodeFromString(WsInboundFrame.serializer(), rawText)
+                    }.getOrNull()
 
-                    when (t) {
-                        "heartbeat" -> {
-                            sendSerialized(Heartbeat(atMs = clock()))
+                    if (inbound == null) {
+                        emitPolicyAudit(
+                            application = application,
+                            eventType = "ws_invalid_frame",
+                            timestampMs = clock(),
+                            requestId = requestId,
+                            clientKey = clientKey,
+                            clientFp = clientFp,
+                            closeCode = CloseReason.Codes.VIOLATED_POLICY.code.toInt(),
+                            reason = "invalid inbound frame schema",
+                            frameBytes = frameBytes,
+                        )
+                        close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "invalid inbound frame schema"))
+                        break
+                    }
+
+                    when (inbound) {
+                        is WsInboundFrame.Heartbeat -> {
+                            if (frameBytes > rateLimitConfig.maxHeartbeatBytes) {
+                                emitPolicyAudit(
+                                    application = application,
+                                    eventType = "ws_heartbeat_oversized",
+                                    timestampMs = clock(),
+                                    requestId = requestId,
+                                    clientKey = clientKey,
+                                    clientFp = clientFp,
+                                    closeCode = CloseReason.Codes.VIOLATED_POLICY.code.toInt(),
+                                    reason = "heartbeat frame too large",
+                                    frameBytes = frameBytes,
+                                )
+                                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "heartbeat frame too large"))
+                                break
+                            }
+                            sendOutbound(WsOutboundFrame.Heartbeat(atMs = clock()))
                         }
 
-                        "relay" -> {
+                        is WsInboundFrame.RelayPayload -> {
+                            if (frameBytes.toLong() > rateLimitConfig.maxRelayWireBytes) {
+                                emitPolicyAudit(
+                                    application = application,
+                                    eventType = "ws_relay_oversized",
+                                    timestampMs = clock(),
+                                    requestId = requestId,
+                                    clientKey = clientKey,
+                                    clientFp = clientFp,
+                                    closeCode = CloseReason.Codes.VIOLATED_POLICY.code.toInt(),
+                                    reason = "relay frame too large",
+                                    frameBytes = frameBytes,
+                                )
+                                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "relay frame too large"))
+                                break
+                            }
+
                             if (anomalyConfig.enabled) {
                                 val eval = room.anomalyEngine.processVector(
                                     mapOf(
-                                        "frameBytes" to frame.data.size.toDouble(),
+                                        "frameBytes" to frameBytes.toDouble(),
                                         "roomMembers" to room.members.size.toDouble(),
                                     )
                                 )
                                 if (eval.isAnomalous) {
+                                    emitPolicyAudit(
+                                        application = application,
+                                        eventType = "ws_ewma_anomaly",
+                                        timestampMs = clock(),
+                                        requestId = requestId,
+                                        clientKey = clientKey,
+                                        clientFp = clientFp,
+                                        closeCode = CloseReason.Codes.VIOLATED_POLICY.code.toInt(),
+                                        reason = "anomalous traffic detected",
+                                        frameBytes = frameBytes,
+                                        ewmaDimension = eval.anomalousDimensions.firstOrNull(),
+                                    )
                                     close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "anomalous traffic detected"))
                                     break
                                 }
                             }
 
-                            val payload = runCatching {
-                                relayJson.decodeFromString(RelayPayload.serializer(), rawText)
-                            }.getOrNull() ?: continue
-
-                            relayToOthers(room, fromMemberId = memberId, payload = payload)
+                            relayToOthers(
+                                room,
+                                fromMemberId = memberId,
+                                payload = WsOutboundFrame.RelayPayload(payload = inbound.payload),
+                            )
                         }
 
-                        else -> {
-                            // Ignore unsupported message types in MVP.
+                        is WsInboundFrame.ClientHello -> {
+                            // Ignore redundant client hello frames after session initialization.
                         }
                     }
                 }
@@ -329,20 +429,53 @@ private fun constantTimeEquals(expected: String, actual: String): Boolean {
     )
 }
 
-private suspend inline fun <reified T> DefaultWebSocketServerSession.receiveDeserializedOrNull(): T? {
-    val frame = runCatching { incoming.receive() }.getOrNull() ?: return null
-    if (frame !is Frame.Text) return null
-    return runCatching { relayJson.decodeFromString<T>(frame.readText()) }.getOrNull()
+private fun sha256Prefix16(value: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(StandardCharsets.UTF_8))
+    return digest.take(8).joinToString("") { "%02x".format(it) }
 }
 
-private suspend fun DefaultWebSocketServerSession.sendSerialized(message: WsMessage) {
-    val text = when (message) {
-        is ClientHello -> relayJson.encodeToString(ClientHello.serializer(), message)
-        is ServerWelcome -> relayJson.encodeToString(ServerWelcome.serializer(), message)
-        is PresenceUpdate -> relayJson.encodeToString(PresenceUpdate.serializer(), message)
-        is Heartbeat -> relayJson.encodeToString(Heartbeat.serializer(), message)
-        is RelayPayload -> relayJson.encodeToString(RelayPayload.serializer(), message)
-    }
+private fun emitPolicyAudit(
+    application: Application,
+    eventType: String,
+    timestampMs: Long,
+    requestId: String?,
+    clientKey: String,
+    clientFp: String?,
+    closeCode: Int?,
+    reason: String,
+    frameBytes: Int? = null,
+    ewmaDimension: String? = null,
+) {
+    val fpPrefix = clientFp?.trim()?.takeIf { it.length >= 16 }?.substring(0, 16)
+    val event = RelayAuditEvent(
+        eventType = eventType,
+        timestampMs = timestampMs,
+        requestId = requestId,
+        actor = VerifiedEdgeActor(
+            clientFpSha256Prefix = fpPrefix,
+            clientIpHash = sha256Prefix16(clientKey),
+        ),
+        policy = PolicyDecision(
+            closeCode = closeCode,
+            reason = reason,
+            frameBytes = frameBytes,
+            ewmaDimension = ewmaDimension,
+        ),
+    )
+    application.log.info(relayJson.encodeToString(RelayAuditEvent.serializer(), event))
+}
+
+private suspend fun DefaultWebSocketServerSession.receiveInboundHelloOrNull(): WsInboundFrame.ClientHello? {
+    val frame = runCatching { incoming.receive() }.getOrNull() ?: return null
+    if (frame !is Frame.Text) return null
+    val parsed = runCatching {
+        strictInboundRelayJson.decodeFromString(WsInboundFrame.serializer(), frame.readText())
+    }.getOrNull()
+    return parsed as? WsInboundFrame.ClientHello
+}
+
+private suspend fun DefaultWebSocketServerSession.sendOutbound(message: WsOutboundFrame) {
+    val text = relayJson.encodeToString(WsOutboundFrame.serializer(), message)
     send(Frame.Text(text))
 }
 
@@ -355,16 +488,20 @@ private suspend fun broadcastPresence(room: PartyRoom) {
             lastSeenMs = it.lastSeenMs,
         )
     }
-    val msg = PresenceUpdate(members = members)
-    val text = relayJson.encodeToString(PresenceUpdate.serializer(), msg)
+    val msg = WsOutboundFrame.PresenceUpdate(members = members)
+    val text = relayJson.encodeToString(WsOutboundFrame.serializer(), msg)
 
     room.members.forEach { m ->
         runCatching { m.session.send(Frame.Text(text)) }
     }
 }
 
-private suspend fun relayToOthers(room: PartyRoom, fromMemberId: String, payload: RelayPayload) {
-    val text = relayJson.encodeToString(RelayPayload.serializer(), payload)
+private suspend fun relayToOthers(
+    room: PartyRoom,
+    fromMemberId: String,
+    payload: WsOutboundFrame.RelayPayload,
+) {
+    val text = relayJson.encodeToString(WsOutboundFrame.serializer(), payload)
     room.members.forEach { m ->
         if (m.memberId == fromMemberId) return@forEach
         runCatching { m.session.send(Frame.Text(text)) }
